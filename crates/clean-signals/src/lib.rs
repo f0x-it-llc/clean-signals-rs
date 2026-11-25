@@ -84,6 +84,7 @@ pub mod mutation;
 pub mod retry;
 pub mod time;
 pub mod use_case;
+pub mod watch_slot;
 
 // Flat public surface — the framework's vocabulary, re-exported at the crate
 // root so downstream code can `use clean_signals::{ControllerCore, Failure, ...}`.
@@ -111,3 +112,4 @@ pub use mutation::{MutationState, mutation_signal};
 pub use retry::RetryPolicy;
 pub use time::sleep;
 pub use use_case::{NoParams, StreamUseCase, UseCase, UseCaseStream};
+pub use watch_slot::WatchSlot;

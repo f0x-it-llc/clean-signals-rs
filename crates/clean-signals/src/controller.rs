@@ -56,6 +56,7 @@ use crate::latest::LatestGate;
 use crate::mutation::MutationState;
 use crate::retry::RetryPolicy;
 use crate::use_case::{StreamUseCase, UseCase};
+use crate::watch_slot::WatchSlot;
 
 /// A single failure listener. Stored behind an [`Arc`] (not [`Box`]) so
 /// [`FailureSink::emit`] can cheaply clone the live set out from under the lock
@@ -81,7 +82,7 @@ type WatchList = Vec<(u64, AbortHandle)>;
 /// lock is held, so a poisoning panic never leaves a torn invariant behind.
 /// Recovering keeps the sink and watch registry fully usable after such a panic
 /// instead of cascading `PoisonError` unwraps through the framework.
-fn lock_recovering<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock_recovering<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -275,6 +276,18 @@ impl WatchHandle {
     pub fn cancel(&self) {
         self.abort.abort();
         prune_watch(&self.registry, self.id);
+    }
+
+    /// Whether this watch's registry entry is still present, i.e. the watch
+    /// has not completed, been cancelled, or been aborted by `dispose`, and
+    /// its controller is still alive. An inert handle (from a disposed
+    /// controller) is never live.
+    pub(crate) fn is_live(&self) -> bool {
+        self.registry.upgrade().is_some_and(|registry| {
+            lock_recovering(&registry)
+                .iter()
+                .any(|(entry_id, _)| *entry_id == self.id)
+        })
     }
 }
 
@@ -715,6 +728,47 @@ impl<F: Failure + Clone> ControllerCore<F> {
             registry: Arc::downgrade(&self.watches),
             id,
         }
+    }
+
+    /// Like [`watch`](Self::watch), but the subscription lives in `slot`,
+    /// which holds at most one live watch.
+    ///
+    /// Any watch the slot already holds is cancelled first (its entry is pruned
+    /// synchronously and no further `on_data` fires from it), then a new watch
+    /// is started and stored in the slot. Safe when the previous watch already
+    /// finished or was aborted by [`dispose`](Self::dispose): cancelling a
+    /// dead watch is a no-op. The slot's internal lock is never held while
+    /// `uc.execute` or any user code runs.
+    ///
+    /// On a disposed controller this behaves like `watch` (inert: nothing is
+    /// spawned or delivered) and leaves the slot empty. Concurrent `watch_in`
+    /// calls on one slot each cancel whatever they displace, so at most one of
+    /// them stays live.
+    ///
+    /// # Races
+    ///
+    /// `watch_in` cancels the held watch, starts the new one, then stores its
+    /// handle. On a multi-threaded runtime a [`WatchSlot::cancel`] from another
+    /// thread that lands in that window finds the slot empty and so does not
+    /// stop the watch being installed. This is exact on single-threaded
+    /// targets, including `wasm32`.
+    pub fn watch_in<S>(
+        &self,
+        slot: &WatchSlot,
+        uc: &S,
+        params: S::Params,
+        on_data: impl Fn(S::Output) + 'static,
+    ) where
+        S: StreamUseCase<Failure = F>,
+        S::Output: 'static,
+    {
+        slot.cancel();
+        let handle = self.watch(uc, params, on_data);
+        if !handle.is_live() {
+            // Disposed controller (inert handle): keep the slot empty.
+            return;
+        }
+        slot.replace(handle);
     }
 
     /// Registers `cleanup` to run when the controller is
@@ -1841,6 +1895,157 @@ mod tests {
                     0,
                     "dispose drains and aborts all live watches"
                 );
+            })
+            .await;
+    }
+
+    // ---- watch_in / WatchSlot -----------------------------------------------
+
+    fn sink() -> (Rc<RefCell<Vec<u32>>>, impl Fn(u32) + 'static) {
+        let store = Rc::new(RefCell::new(Vec::<u32>::new()));
+        let s = Rc::clone(&store);
+        (store, move |v| s.borrow_mut().push(v))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn watch_in_switch_silences_old_stream_and_keeps_one_entry() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                ensure_executor();
+                let controller = ControllerCore::<NetworkFailure>::new();
+                let slot = WatchSlot::new();
+
+                let (a_vals, a_cb) = sink();
+                controller.watch_in(&slot, &SlowTicker, (), a_cb);
+                let gate_a = SlowTicker::take_gate();
+                pump().await;
+                assert_eq!(*a_vals.borrow(), vec![1]);
+                assert!(slot.is_active());
+
+                let (b_vals, b_cb) = sink();
+                controller.watch_in(&slot, &SlowTicker, (), b_cb);
+                let gate_b = SlowTicker::take_gate();
+                assert_eq!(controller.watches.lock().unwrap().len(), 1);
+
+                let _ = gate_a.send(());
+                pump().await;
+                assert_eq!(*a_vals.borrow(), vec![1], "nothing more from A");
+                assert_eq!(*b_vals.borrow(), vec![1]);
+
+                let _ = gate_b.send(());
+                pump().await;
+                assert_eq!(*b_vals.borrow(), vec![1, 2], "B's items arrive");
+                controller.dispose();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn watch_in_repeated_switching_never_grows_registry() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                ensure_executor();
+                let controller = ControllerCore::<NetworkFailure>::new();
+                let slot = WatchSlot::new();
+                for _ in 0..5 {
+                    controller.watch_in(&slot, &SlowTicker, (), |_v| {});
+                    assert_eq!(controller.watches.lock().unwrap().len(), 1);
+                    assert!(slot.is_active());
+                }
+                slot.cancel();
+                assert_eq!(controller.watches.lock().unwrap().len(), 0);
+                controller.dispose();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slot_cancel_stops_delivery_and_is_idempotent() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                ensure_executor();
+                let controller = ControllerCore::<NetworkFailure>::new();
+                let slot = WatchSlot::new();
+                let (vals, cb) = sink();
+                controller.watch_in(&slot, &SlowTicker, (), cb);
+                let gate = SlowTicker::take_gate();
+                pump().await;
+                assert_eq!(*vals.borrow(), vec![1]);
+
+                slot.cancel();
+                slot.cancel();
+                assert!(!slot.is_active());
+                let _ = gate.send(());
+                pump().await;
+                assert_eq!(*vals.borrow(), vec![1]);
+                controller.dispose();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn watch_in_on_disposed_controller_is_inert_and_slot_empty() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                ensure_executor();
+                let controller = ControllerCore::<NetworkFailure>::new();
+                controller.dispose();
+                let slot = WatchSlot::new();
+                let (vals, cb) = sink();
+                controller.watch_in(&slot, &Ticker, 3, cb);
+                assert_eq!(controller.watches.lock().unwrap().len(), 0);
+                assert!(!slot.is_active());
+                assert!(slot.held.lock().unwrap().is_none(), "slot left empty");
+                pump().await;
+                assert!(vals.borrow().is_empty());
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slot_is_inactive_after_natural_end_and_watch_in_still_works() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                ensure_executor();
+                let controller = ControllerCore::<NetworkFailure>::new();
+                let slot = WatchSlot::new();
+                let (vals, cb) = sink();
+                controller.watch_in(&slot, &Ticker, 2, cb);
+                assert!(slot.is_active(), "active until the driver finishes");
+                pump().await;
+                assert_eq!(*vals.borrow(), vec![1, 2]);
+                assert!(!slot.is_active(), "stream ended naturally");
+                slot.cancel(); // no-op on a finished watch
+
+                // Re-using the slot after the previous watch finished is fine.
+                let (vals2, cb2) = sink();
+                controller.watch_in(&slot, &Ticker, 1, cb2);
+                assert!(slot.is_active());
+                pump().await;
+                assert_eq!(*vals2.borrow(), vec![1]);
+                controller.dispose();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slot_is_inactive_after_dispose_and_cancel_is_noop() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                ensure_executor();
+                let controller = ControllerCore::<NetworkFailure>::new();
+                let slot = WatchSlot::new();
+                controller.watch_in(&slot, &SlowTicker, (), |_v| {});
+                assert!(slot.is_active());
+                controller.dispose();
+                assert!(!slot.is_active(), "dispose aborts the held watch");
+                slot.cancel();
+                slot.cancel();
+                assert!(!slot.is_active());
+
+                // Switching on the disposed controller stays inert.
+                controller.watch_in(&slot, &SlowTicker, (), |_v| {});
+                assert!(!slot.is_active());
             })
             .await;
     }
