@@ -7,25 +7,25 @@
 //!
 //! Server functions are Leptos's transport primitive, so this is the one place
 //! the data layer imports from `leptos` — analogous to a `reqwest`/`tonic`
-//! client in a networked app. The import is kept narrow (the `server` macro +
-//! `ServerFnError`); no reactive/DOM/view types cross into the data layer.
+//! client in a networked app. The import is kept narrow (the `server` macro; the
+//! typed error lives in `models`); no reactive/DOM/view types cross into the data layer.
 //! Server-only dependencies (the store, `use_context`) are imported *inside*
 //! the bodies, which only exist on the `ssr` build.
 
-use super::models::MemberDto;
-use leptos::prelude::{ServerFnError, server};
+use super::models::{MemberDto, TeamServerError};
+use leptos::prelude::server;
 
 /// Fetches every team member. Transport-level failures surface as
-/// [`ServerFnError`]; [`super::repositories::ServerFnTeamRepo`] maps them to
+/// [`TeamServerError`]; [`super::repositories::ServerFnTeamRepo`] maps them to
 /// `TeamFailure` at the one conversion site.
 #[server]
-pub async fn fetch_team() -> Result<Vec<MemberDto>, ServerFnError> {
+pub async fn fetch_team() -> Result<Vec<MemberDto>, TeamServerError> {
     use super::store::TeamStore;
     use leptos::prelude::use_context;
     use std::sync::Arc;
 
     let Some(store) = use_context::<Arc<TeamStore>>() else {
-        return Err(ServerFnError::ServerError(
+        return Err(TeamServerError::Transport(
             "team store missing from server context".to_string(),
         ));
     };
@@ -34,15 +34,16 @@ pub async fn fetch_team() -> Result<Vec<MemberDto>, ServerFnError> {
 
 /// Renames the member with `id`, returning the updated wire row. Input
 /// validation (empty/too-short names) lives in the `UpdateMember` use case and
-/// never reaches this transport; the only failure here is an unknown `id`.
+/// never reaches this transport; the only application failure here is an unknown `id`,
+/// reported as [`TeamServerError::NotFound`].
 #[server]
-pub async fn rename_member(id: String, name: String) -> Result<MemberDto, ServerFnError> {
+pub async fn rename_member(id: String, name: String) -> Result<MemberDto, TeamServerError> {
     use super::store::TeamStore;
     use leptos::prelude::use_context;
     use std::sync::Arc;
 
     let Some(store) = use_context::<Arc<TeamStore>>() else {
-        return Err(ServerFnError::ServerError(
+        return Err(TeamServerError::Transport(
             "team store missing from server context".to_string(),
         ));
     };

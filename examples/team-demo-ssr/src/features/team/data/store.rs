@@ -17,8 +17,7 @@
 //! `RetryPolicy` issues — so the retry demonstration ports cleanly to SSR,
 //! where each retry is a real round-trip rather than an in-process call.
 
-use crate::features::team::data::models::MemberDto;
-use leptos::prelude::ServerFnError;
+use crate::features::team::data::models::{MemberDto, TeamServerError};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -36,7 +35,7 @@ pub struct TeamStore {
 impl TeamStore {
     /// `latency` is applied to every call; the first `failures_before_success`
     /// calls to [`Self::fetch_members`] fail with a transient
-    /// [`ServerFnError::ServerError`] (retryable at the repository boundary)
+    /// [`TeamServerError::Transport`] (retryable at the repository boundary)
     /// before the seeded data is ever returned.
     pub fn new(latency: Duration, failures_before_success: u32) -> Self {
         Self {
@@ -49,13 +48,13 @@ impl TeamStore {
 
     /// Returns every member, after simulating latency and the configured
     /// transient failures. A transient failure is a
-    /// [`ServerFnError::ServerError`] — the repository maps it to a *retryable*
+    /// [`TeamServerError::Transport`] — the repository maps it to a *retryable*
     /// `TeamFailure::Network`.
-    pub async fn fetch_members(&self) -> Result<Vec<MemberDto>, ServerFnError> {
+    pub async fn fetch_members(&self) -> Result<Vec<MemberDto>, TeamServerError> {
         clean_signals::time::sleep(self.latency).await;
         let attempt = self.list_fetches.fetch_add(1, Ordering::SeqCst);
         if attempt < self.failures_before_success {
-            return Err(ServerFnError::ServerError(
+            return Err(TeamServerError::Transport(
                 "temporary upstream error".to_string(),
             ));
         }
@@ -63,13 +62,14 @@ impl TeamStore {
     }
 
     /// Renames the member with `id`, returning the updated row. An unknown
-    /// `id` is a bad-argument error ([`ServerFnError::Args`]) — the repository
-    /// maps it to a *non-retryable* `TeamFailure::Validation`.
+    /// `id` is the typed [`TeamServerError::NotFound`] outcome — distinct from a
+    /// framework argument error — which the repository maps to the
+    /// payload-free, non-retryable `TeamFailure::NotFound`.
     pub async fn patch_member_name(
         &self,
         id: &str,
         name: &str,
-    ) -> Result<MemberDto, ServerFnError> {
+    ) -> Result<MemberDto, TeamServerError> {
         clean_signals::time::sleep(self.latency).await;
         let mut rows = self.rows.write().unwrap();
         match rows.iter_mut().find(|row| row.id == id) {
@@ -77,7 +77,7 @@ impl TeamStore {
                 row.name = name.to_string();
                 Ok(row.clone())
             }
-            None => Err(ServerFnError::Args(format!("no member {id}"))),
+            None => Err(TeamServerError::NotFound),
         }
     }
 }
@@ -123,12 +123,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn patch_member_name_errors_for_unknown_id() {
+    async fn patch_member_name_reports_not_found_for_unknown_id() {
         let store = TeamStore::new(Duration::from_millis(0), 0);
         let err = store
             .patch_member_name("nope", "New Name")
             .await
             .unwrap_err();
-        assert!(matches!(err, ServerFnError::Args(_)));
+        assert_eq!(err, TeamServerError::NotFound);
     }
 }

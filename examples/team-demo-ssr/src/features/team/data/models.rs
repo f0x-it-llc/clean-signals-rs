@@ -5,6 +5,8 @@
 //! `templates/AGENTS.md` data rules).
 
 use crate::features::team::domain::entities::Member;
+use leptos::prelude::{FromServerFnError, ServerFnErrorErr};
+use leptos::server_fn::codec::JsonEncoding;
 use serde::{Deserialize, Serialize};
 
 /// Wire representation of a member, as the server functions hand it back and
@@ -16,6 +18,36 @@ pub struct MemberDto {
     pub name: String,
     pub role: String,
     pub email: String,
+}
+
+/// The typed error that crosses the server-function boundary. Each outcome the
+/// repository must tell apart is its own variant, so the mapping to
+/// `TeamFailure` never inspects message text.
+///
+/// - [`Self::NotFound`] is the *application* outcome "no such member" — the
+///   server returns it deliberately, and it carries no payload.
+/// - [`Self::InvalidArgs`] is raised by the framework itself when a request's
+///   arguments are missing or fail to deserialize (a malformed or
+///   version-skewed request). It is deliberately a different variant from
+///   `NotFound`.
+/// - [`Self::Transport`] covers every other transport or server failure and is
+///   treated as transient.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TeamServerError {
+    NotFound,
+    InvalidArgs,
+    Transport(String),
+}
+
+impl FromServerFnError for TeamServerError {
+    type Encoder = JsonEncoding;
+
+    fn from_server_fn_error(value: ServerFnErrorErr) -> Self {
+        match value {
+            ServerFnErrorErr::Args(_) | ServerFnErrorErr::MissingArg(_) => Self::InvalidArgs,
+            other => Self::Transport(other.to_string()),
+        }
+    }
 }
 
 impl From<MemberDto> for Member {
@@ -55,6 +87,21 @@ mod tests {
         let member: Member = dto.into();
         assert_eq!(member.id, "u1");
         assert_eq!(member.name, "Ava Chen");
+    }
+
+    #[test]
+    fn framework_argument_errors_become_invalid_args_not_not_found() {
+        let args = TeamServerError::from_server_fn_error(ServerFnErrorErr::Args("bad".into()));
+        let missing =
+            TeamServerError::from_server_fn_error(ServerFnErrorErr::MissingArg("id".into()));
+        assert_eq!(args, TeamServerError::InvalidArgs);
+        assert_eq!(missing, TeamServerError::InvalidArgs);
+    }
+
+    #[test]
+    fn other_framework_errors_become_transport() {
+        let err = TeamServerError::from_server_fn_error(ServerFnErrorErr::Request("x".into()));
+        assert!(matches!(err, TeamServerError::Transport(_)));
     }
 
     #[test]

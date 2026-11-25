@@ -13,10 +13,10 @@
 //! constructs it with [`ServerFnTeamRepo::new`].
 
 use crate::failure::TeamFailure;
+use crate::features::team::data::models::TeamServerError;
 use crate::features::team::data::server_fns::{fetch_team, rename_member};
 use crate::features::team::domain::entities::Member;
 use crate::features::team::domain::repositories::TeamRepository;
-use leptos::prelude::ServerFnError;
 
 /// [`TeamRepository`] backed by the `#[server]` transport in
 /// [`super::server_fns`].
@@ -47,22 +47,22 @@ impl TeamRepository for ServerFnTeamRepo {
 /// type — per `docs/CODE_STANDARDS.md`, no raw transport error may cross the
 /// repository boundary.
 ///
-/// The mapping keys off the [`ServerFnError`] *variant*, never its message
-/// string (per the "never string-match on error text" rule): a bad-argument
-/// error is a non-retryable [`TeamFailure::Validation`]; every other transport
-/// error (server error, dropped request/response, (de)serialization) is a
-/// transient [`TeamFailure::Network`], which the controller's `RetryPolicy`
-/// will absorb.
-///
-/// The store reports an unknown member id as [`ServerFnError::Args`] — the
-/// SSR analogue of the CSR demo's HTTP 404 — so that variant becomes the
-/// payload-free [`TeamFailure::NotFound`]: the server's message is dropped and
-/// never reaches a user-facing message.
-fn map_server_fn_error(err: ServerFnError) -> TeamFailure {
+/// The mapping keys off the [`TeamServerError`] *variant*, never message text
+/// (per the "never string-match on error text" rule). The server reports an
+/// unknown member id as the dedicated [`TeamServerError::NotFound`] outcome —
+/// the SSR analogue of the CSR demo's HTTP 404 — which becomes the
+/// payload-free [`TeamFailure::NotFound`]. A framework argument error
+/// ([`TeamServerError::InvalidArgs`]) is a different thing — a malformed or
+/// version-skewed request — and becomes a non-retryable
+/// [`TeamFailure::Validation`] with fixed text. Every other transport error is
+/// a transient, retryable [`TeamFailure::Network`].
+fn map_server_fn_error(err: TeamServerError) -> TeamFailure {
     match err {
-        ServerFnError::Args(_) => TeamFailure::NotFound,
-        ServerFnError::MissingArg(msg) => TeamFailure::Validation(msg),
-        other => TeamFailure::Network(other.to_string()),
+        TeamServerError::NotFound => TeamFailure::NotFound,
+        TeamServerError::InvalidArgs => {
+            TeamFailure::Validation("The request could not be understood.".to_string())
+        }
+        TeamServerError::Transport(msg) => TeamFailure::Network(msg),
     }
 }
 
@@ -71,9 +71,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn args_error_maps_to_non_retryable_not_found_without_the_message() {
+    fn not_found_maps_to_non_retryable_not_found_without_id_or_server_text() {
         use clean_signals::Failure;
-        let failure = map_server_fn_error(ServerFnError::Args("no member u9".to_string()));
+        let failure = map_server_fn_error(TeamServerError::NotFound);
         assert_eq!(failure, TeamFailure::NotFound);
         assert!(!failure.is_retryable());
         assert!(!failure.user_message().contains("u9"));
@@ -81,15 +81,34 @@ mod tests {
     }
 
     #[test]
-    fn missing_arg_error_maps_to_validation() {
-        let failure = map_server_fn_error(ServerFnError::MissingArg("id".to_string()));
+    fn argument_deserialization_error_maps_to_non_retryable_validation() {
+        use clean_signals::Failure;
+        use leptos::prelude::{FromServerFnError, ServerFnErrorErr};
+        let err = TeamServerError::from_server_fn_error(ServerFnErrorErr::Args(
+            "invalid type: expected string".to_string(),
+        ));
+        let failure = map_server_fn_error(err);
         assert!(matches!(failure, TeamFailure::Validation(_)));
+        assert_ne!(failure, TeamFailure::NotFound);
+        assert!(!failure.is_retryable());
+        assert!(!failure.user_message().contains("expected string"));
+    }
+
+    #[test]
+    fn missing_arg_error_maps_to_validation() {
+        use leptos::prelude::{FromServerFnError, ServerFnErrorErr};
+        let err =
+            TeamServerError::from_server_fn_error(ServerFnErrorErr::MissingArg("id".to_string()));
+        assert!(matches!(
+            map_server_fn_error(err),
+            TeamFailure::Validation(_)
+        ));
     }
 
     #[test]
     fn server_error_maps_to_retryable_network() {
         use clean_signals::Failure;
-        let failure = map_server_fn_error(ServerFnError::ServerError(
+        let failure = map_server_fn_error(TeamServerError::Transport(
             "temporary upstream error".to_string(),
         ));
         assert!(matches!(failure, TeamFailure::Network(_)));
@@ -99,7 +118,8 @@ mod tests {
     #[test]
     fn transport_response_error_maps_to_retryable_network() {
         use clean_signals::Failure;
-        let failure = map_server_fn_error(ServerFnError::Response("connection reset".to_string()));
+        let failure =
+            map_server_fn_error(TeamServerError::Transport("connection reset".to_string()));
         assert!(matches!(failure, TeamFailure::Network(_)));
         assert!(failure.is_retryable());
     }
