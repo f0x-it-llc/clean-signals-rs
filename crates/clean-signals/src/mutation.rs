@@ -11,6 +11,15 @@
 //! The four states are `Idle | Pending | Success | Failed`. `Success` and
 //! `Failed` are *not* locks: a later call starts the operation again.
 //!
+//! `run_mutation` returns `None` when it refuses a call because one is already
+//! pending; that is not a success. If a call's future is dropped before it
+//! settles (a timeout, `select!`, an aborted task) while its controller is
+//! still live, the signal is reset from `Pending` to `Idle`, so later calls
+//! are not refused forever. Write a mutation signal only through
+//! `run_mutation`: the reset replaces whatever `Pending` it finds, so an
+//! outside write while a call is in flight can let a dropped earlier call
+//! reset a later call's `Pending`.
+//!
 //! A mutation signal belongs to the controller that runs it: if that
 //! controller is disposed mid-flight the signal stays at `Pending`, so do not
 //! reuse it from another controller.

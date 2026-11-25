@@ -5,7 +5,9 @@
 //! [`WatchHandle`] and cancelling it by hand on every change is easy to get
 //! wrong; [`ControllerCore::watch_in`](crate::ControllerCore::watch_in) with a
 //! `WatchSlot` does it atomically: starting a new watch cancels the previous
-//! one.
+//! one. Cancelling or replacing the held watch from inside its own `on_data`
+//! stops its delivery immediately, including items its stream already had
+//! ready.
 
 use std::sync::Mutex;
 
@@ -29,13 +31,20 @@ impl WatchSlot {
     /// Cancels and clears the held watch, if any. Idempotent; a no-op when the
     /// slot is empty or its watch already ended.
     ///
+    /// Safe to call from inside the held watch's own `on_data`: delivery from
+    /// that watch stops immediately, and no further `on_data` fires from it,
+    /// including for items its stream already had ready.
+    ///
     /// # Races
     ///
     /// [`watch_in`](crate::ControllerCore::watch_in) cancels the held watch,
     /// starts the new one, then stores its handle. On a multi-threaded runtime
     /// a `cancel()` from another thread that lands in that window finds the
-    /// slot empty and so does not stop the watch being installed. This is exact
-    /// on single-threaded targets, including `wasm32`.
+    /// slot empty and so does not stop the watch being installed. Likewise, a
+    /// `cancel()` from another thread can land just after the held watch's
+    /// driver has passed its cancellation check, so that watch may deliver one
+    /// more item (see [`WatchHandle::cancel`]). Both are exact on
+    /// single-threaded targets, including `wasm32`.
     pub fn cancel(&self) {
         let old = self.take();
         if let Some(handle) = old {

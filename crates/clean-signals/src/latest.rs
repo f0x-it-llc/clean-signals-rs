@@ -14,6 +14,13 @@
 //! issuing a new one (e.g. when the view that wanted the result goes away, or
 //! the state is reset by other means).
 //!
+//! The gate decides who may publish; it cancels nothing. A superseded load
+//! still runs to completion — including any retries and backoff waits — since
+//! its ticket is only checked when it finishes. And once no current ticket is
+//! left (after `invalidate`, or when the newest load's future is dropped),
+//! nothing will publish: a target left in a loading state stays there until
+//! the caller writes it or starts another load.
+//!
 //! [`ControllerCore::run_latest_into`](crate::controller::ControllerCore::run_latest_into)
 //! applies the gate to an [`AsyncState`](crate::async_state::AsyncState)
 //! signal; the gate itself is reactive-system-agnostic and can guard any
@@ -69,6 +76,14 @@ impl LatestGate {
 
     /// Advances the generation without issuing a ticket, making every
     /// outstanding ticket stale.
+    ///
+    /// Invalidation stops nothing from running: in-flight operations still run
+    /// to completion, including their retries and backoff, and are only
+    /// refused when they check their ticket at the end. Since no ticket is
+    /// current afterwards, nothing will settle the guarded target either — with
+    /// [`ControllerCore::run_latest_into`](crate::controller::ControllerCore::run_latest_into)
+    /// the signal stays at `Loading` / `Reloading` until the caller writes a
+    /// state or starts another call through the gate.
     pub fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }

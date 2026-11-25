@@ -261,6 +261,12 @@ impl Drop for Subscription {
 /// explicitly.
 pub struct WatchHandle {
     abort: AbortHandle,
+    /// Set by [`cancel`](Self::cancel) and read by the driver before every
+    /// delivery. [`AbortHandle::abort`] is only observed when the driving task
+    /// is next polled, so without this flag a cancel issued from inside
+    /// `on_data` would let the driver keep delivering items its stream already
+    /// had ready within the same poll.
+    cancelled: Arc<AtomicBool>,
     /// Back-reference to the owning controller's watch registry, so `cancel`
     /// can prune this watch's entry synchronously. `Weak` avoids keeping the
     /// controller alive; a disposed-controller (inert) handle holds an empty
@@ -271,9 +277,23 @@ pub struct WatchHandle {
 }
 
 impl WatchHandle {
-    /// Cancels just this watch immediately (aborts its driving task at the next
-    /// poll) and prunes its registry entry synchronously. Idempotent.
+    /// Cancels just this watch immediately and prunes its registry entry
+    /// synchronously. Idempotent.
+    ///
+    /// The driver checks for cancellation before every delivery, and its task
+    /// is aborted at the next poll. So a `cancel` made from inside this
+    /// watch's own `on_data` stops delivery immediately, even when its stream
+    /// already has further items ready.
+    ///
+    /// # Races
+    ///
+    /// On a multi-threaded runtime, a `cancel` from another thread can land
+    /// just after the driver has passed its check, so one more item may be
+    /// delivered after `cancel` returns. On single-threaded targets
+    /// (including `wasm32`), and for a cancel made from inside `on_data`, no
+    /// `on_data` fires after `cancel` returns.
     pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         self.abort.abort();
         prune_watch(&self.registry, self.id);
     }
@@ -500,6 +520,22 @@ impl<F: Failure + Clone> ControllerCore<F> {
     /// Unlike `run_into`, where the final failure is emitted before `into` is
     /// written, here `into` is written first and the failure emitted after.
     ///
+    /// # A signal nothing settles
+    ///
+    /// Only the newest call writes the outcome. After
+    /// [`LatestGate::invalidate`], or when the newest call's future is dropped
+    /// before it finishes (a timeout, `select!`, an aborted task), nothing will
+    /// settle `into`: it stays at [`AsyncState::Loading`] /
+    /// [`AsyncState::Reloading`] until the caller writes a state itself or
+    /// starts another call through the gate.
+    ///
+    /// # Superseded calls still run
+    ///
+    /// Supersession does not cancel anything. A superseded call still runs to
+    /// completion — including its retries and backoff waits — because its
+    /// ticket is checked only when it finishes; only its write and emission
+    /// are suppressed. Drop the call's future to stop it early.
+    ///
     /// # Races (narrow, accepted)
     ///
     /// The ticket check and the following write are not one atomic step. On a
@@ -555,6 +591,10 @@ impl<F: Failure + Clone> ControllerCore<F> {
     ///
     /// `Success` and `Failed` are not locks: a later call starts again.
     ///
+    /// `None` means the call was **refused** because a mutation was already
+    /// pending on `into`: the use case did not run and the write was not
+    /// sent. It must not be treated as success.
+    ///
     /// A refused call (`None`) does not notify subscribers of `into`: the
     /// check-and-set is a single atomic update that only marks the signal
     /// changed when it actually writes `Pending`.
@@ -565,12 +605,43 @@ impl<F: Failure + Clone> ControllerCore<F> {
     /// disposed controller the use case still runs and its result is
     /// returned, as with [`run_into`](Self::run_into).
     ///
+    /// # Retries re-send the write
+    ///
+    /// A retry policy in `opts.retry` re-executes `uc`, which sends the write
+    /// again. A failure such as a timeout can be reported after the write was
+    /// already applied, so a retry may apply it twice. Configure a retry
+    /// policy only for idempotent writes.
+    ///
+    /// # Cancellation
+    ///
+    /// If the future returned by this call ends without settling after it
+    /// has set `Pending` — it is dropped because the caller wrapped it in a
+    /// timeout or `select!` or its task was aborted, or the use case panicked
+    /// on a target that unwinds — `into` is reset from `Pending` to
+    /// [`MutationState::Idle`], so later calls are not refused forever. The
+    /// reset happens only when the controller is not disposed, goes through
+    /// `try_*` (a disposed signal is left alone), and never overwrites a
+    /// settled `Success` or `Failed`. A refused call never resets anything.
+    /// `Idle` after a cancellation does not mean the write did not happen:
+    /// the use case may already have applied it.
+    ///
+    /// Write the mutation signal only through `run_mutation`. The reset
+    /// replaces whatever `Pending` it finds, so if other code writes `into`
+    /// while a call is in flight (for example sets it back to `Idle`), a
+    /// later call can set `Pending` again, and dropping the earlier call
+    /// would then reset the later call's `Pending`.
+    ///
     /// # Dispose
     ///
     /// - A dispose that lands while the mutation is in flight leaves `into`
-    ///   at `Pending`, because no write follows a dispose. A mutation signal
+    ///   at `Pending`, because no write follows a dispose — neither the
+    ///   completion write nor the cancellation reset. A mutation signal
     ///   therefore belongs to the controller that runs it and should not be
     ///   reused by another controller.
+    /// - On a disposed controller a `Pending` left from before the dispose is
+    ///   still honoured: the call returns `None` without running. Calls made
+    ///   after the dispose are not serialised, though — they never write
+    ///   `Pending`, so several of them can run at the same time.
     /// - If the signal itself has been disposed, single-flight cannot apply:
     ///   the use case runs and its result is returned.
     /// - The disposed check and the `Pending` write are two steps, so on a
@@ -591,6 +662,9 @@ impl<F: Failure + Clone> ControllerCore<F> {
         U::Params: Clone,
         U::Output: Clone + Send + Sync + 'static,
     {
+        // Armed only once this call has itself written `Pending`; a refused
+        // call returns before one exists, so it can never reset anything.
+        let mut reset_guard = None;
         if !self.is_disposed() {
             // Check-and-set in one update so two callers cannot both pass.
             // The conditional-notify form keeps a refused call silent.
@@ -602,11 +676,15 @@ impl<F: Failure + Clone> ControllerCore<F> {
                     (true, true)
                 }
             });
-            if started == Some(false) {
-                return None;
+            match started {
+                Some(false) => return None,
+                Some(true) => reset_guard = Some(ResetPendingOnDrop::arm(into, &self.disposed)),
+                // The signal is disposed: nothing was written, nothing to reset.
+                None => {}
             }
         } else if into.try_get_untracked().is_some_and(|s| s.is_pending()) {
-            // Disposed: never write, but still honour single-flight.
+            // Disposed: never write. A `Pending` left from before the dispose
+            // is still honoured, but calls made after it are not serialised.
             return None;
         }
 
@@ -616,6 +694,11 @@ impl<F: Failure + Clone> ControllerCore<F> {
                 Ok(value) => MutationState::Success(value.clone()),
                 Err(failure) => MutationState::Failed(failure.clone()),
             });
+        }
+        // Settled (or, on a controller disposed mid-flight, deliberately left
+        // `Pending`): the guard must not touch the signal any more.
+        if let Some(guard) = reset_guard {
+            guard.disarm();
         }
         Some(result)
     }
@@ -662,7 +745,13 @@ impl<F: Failure + Clone> ControllerCore<F> {
     /// drives it.)
     ///
     /// The returned [`WatchHandle`] can cancel this single watch early; dropping
-    /// it does not.
+    /// it does not. Before every delivery the driver checks whether the
+    /// controller was disposed or this watch was cancelled, so a cancel (or a
+    /// dispose) issued from inside `on_data` stops delivery immediately — no
+    /// further `on_data` call and no further failure emitted — even for items
+    /// the stream already had ready. No lock is held while `on_data` runs. A
+    /// cancel from another thread on a multi-threaded runtime can still let
+    /// one more item through (see the races note on [`WatchHandle::cancel`]).
     pub fn watch<S>(
         &self,
         uc: &S,
@@ -676,6 +765,7 @@ impl<F: Failure + Clone> ControllerCore<F> {
         let mut stream = uc.execute(params);
         let failures = self.failures.clone();
         let disposed = Arc::clone(&self.disposed);
+        let cancelled = Arc::new(AtomicBool::new(false));
 
         let (abort_handle, abort_reg) = AbortHandle::new_pair();
 
@@ -690,8 +780,10 @@ impl<F: Failure + Clone> ControllerCore<F> {
                 // (already aborted, holds no registry entry) whose `cancel` is a
                 // no-op.
                 abort_handle.abort();
+                cancelled.store(true, Ordering::SeqCst);
                 return WatchHandle {
                     abort: abort_handle,
+                    cancelled,
                     registry: Weak::new(),
                     id: 0,
                 };
@@ -703,12 +795,18 @@ impl<F: Failure + Clone> ControllerCore<F> {
 
         let driver = {
             let registry = Arc::downgrade(&self.watches);
+            let cancelled = Arc::clone(&cancelled);
             async move {
                 // Prune this watch's registry entry on normal completion or
                 // abort (the guard is dropped in both cases).
                 let _guard = RemoveOnDrop { registry, id };
                 while let Some(item) = stream.next().await {
-                    if disposed.load(Ordering::SeqCst) {
+                    // Checked before every delivery, with no lock held. The
+                    // abort only takes effect at the next poll, and a stream
+                    // with items already ready yields them all within one
+                    // poll, so a cancel (or `watch_in` replacement) issued
+                    // from inside `on_data` is observed here.
+                    if disposed.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
                         break;
                     }
                     match item {
@@ -725,6 +823,7 @@ impl<F: Failure + Clone> ControllerCore<F> {
 
         WatchHandle {
             abort: abort_handle,
+            cancelled,
             registry: Arc::downgrade(&self.watches),
             id,
         }
@@ -734,7 +833,8 @@ impl<F: Failure + Clone> ControllerCore<F> {
     /// which holds at most one live watch.
     ///
     /// Any watch the slot already holds is cancelled first (its entry is pruned
-    /// synchronously and no further `on_data` fires from it), then a new watch
+    /// synchronously and, except for the race noted below, no further
+    /// `on_data` fires from it), then a new watch
     /// is started and stored in the slot. Safe when the previous watch already
     /// finished or was aborted by [`dispose`](Self::dispose): cancelling a
     /// dead watch is a no-op. The slot's internal lock is never held while
@@ -745,13 +845,24 @@ impl<F: Failure + Clone> ControllerCore<F> {
     /// calls on one slot each cancel whatever they displace, so at most one of
     /// them stays live.
     ///
+    /// # Cancelling from inside `on_data`
+    ///
+    /// A watch may cancel or replace itself from its own `on_data`, by calling
+    /// [`WatchSlot::cancel`] or `watch_in` on the same slot. Delivery from the
+    /// cancelled watch stops immediately: no further `on_data` fires from it,
+    /// including for items its stream already had ready. A replacement watch
+    /// started this way delivers its own items as usual.
+    ///
     /// # Races
     ///
     /// `watch_in` cancels the held watch, starts the new one, then stores its
     /// handle. On a multi-threaded runtime a [`WatchSlot::cancel`] from another
     /// thread that lands in that window finds the slot empty and so does not
-    /// stop the watch being installed. This is exact on single-threaded
-    /// targets, including `wasm32`.
+    /// stop the watch being installed. Likewise, when the displaced watch's
+    /// driver runs on another thread, it may already have passed its
+    /// cancellation check and deliver one more item (see
+    /// [`WatchHandle::cancel`]). Both are exact on single-threaded targets,
+    /// including `wasm32`.
     pub fn watch_in<S>(
         &self,
         slot: &WatchSlot,
@@ -864,6 +975,71 @@ where
         },
     };
     into.try_set(next);
+}
+
+/// RAII guard that makes [`ControllerCore::run_mutation`] cancel-safe.
+///
+/// Armed only after the call has itself written [`MutationState::Pending`].
+/// If the call's future then ends without settling — it is dropped mid-flight,
+/// or the use case panics on a target that unwinds — the guard's `Drop`
+/// resets `into` to [`MutationState::Idle`], so the signal does not stay
+/// `Pending` and refuse every later call. The completion path
+/// [`disarm`](Self::disarm)s it once the outcome has been handled.
+///
+/// Per the `try_*` rule for framework writes, the reset is skipped entirely
+/// once the owning controller is disposed (preserving the
+/// Pending-after-dispose contract), goes through `try_maybe_update` so a
+/// disposed signal is an inert no-op, only replaces a state that is still
+/// `Pending`, and holds no controller lock while it writes.
+struct ResetPendingOnDrop<'a, T, F>
+where
+    T: Send + Sync + 'static,
+    F: Send + Sync + 'static,
+{
+    into: RwSignal<MutationState<T, F>>,
+    disposed: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a, T, F> ResetPendingOnDrop<'a, T, F>
+where
+    T: Send + Sync + 'static,
+    F: Send + Sync + 'static,
+{
+    /// Arms a guard for a call that has just written `Pending` into `into`.
+    fn arm(into: RwSignal<MutationState<T, F>>, disposed: &'a AtomicBool) -> Self {
+        Self {
+            into,
+            disposed,
+            armed: true,
+        }
+    }
+
+    /// Consumes the guard without touching the signal.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<T, F> Drop for ResetPendingOnDrop<'_, T, F>
+where
+    T: Send + Sync + 'static,
+    F: Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        if !self.armed || self.disposed.load(Ordering::SeqCst) {
+            return;
+        }
+        // Notify subscribers only when the state actually changes.
+        self.into.try_maybe_update(|state| {
+            if state.is_pending() {
+                *state = MutationState::Idle;
+                (true, ())
+            } else {
+                (false, ())
+            }
+        });
+    }
 }
 
 impl<F: Failure + Clone> Default for ControllerCore<F> {
@@ -1766,6 +1942,157 @@ mod tests {
         );
     }
 
+    /// A use case that panics when executed, for the unwinding-cancellation
+    /// path of `run_mutation`.
+    struct Panicking;
+    #[async_trait::async_trait]
+    impl UseCase for Panicking {
+        type Params = i32;
+        type Output = i32;
+        type Failure = NetworkFailure;
+        async fn execute(&self, _p: i32) -> Result<i32, NetworkFailure> {
+            panic!("use case panicked");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_mutation_dropped_mid_flight_resets_pending_to_idle() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let state = mutation_signal::<i32, NetworkFailure>();
+        let (uc, release, mut started) = Gated::new();
+
+        let mut call = Box::pin(controller.run_mutation(&uc, 1, state, RunOptions::default()));
+        assert!(
+            futures::poll!(call.as_mut()).is_pending(),
+            "parked on the gate"
+        );
+        assert_eq!(started.try_recv(), Ok(Some(())), "use case entered");
+        assert!(state.get_untracked().is_pending());
+        assert!(controller.is_loading().get_untracked());
+
+        // Dropped before the gate is released, e.g. by a timeout.
+        drop(call);
+        drop(release);
+        assert_eq!(state.get_untracked(), MutationState::Idle);
+        assert!(!controller.is_loading().get_untracked());
+
+        // The signal is usable again: the next call runs.
+        let next = controller
+            .run_mutation(&Doubler, 3, state, RunOptions::default())
+            .await;
+        assert_eq!(next, Some(Ok(6)));
+        assert_eq!(state.get_untracked(), MutationState::Success(6));
+        controller.dispose();
+    }
+
+    #[tokio::test]
+    async fn run_mutation_dropped_refused_call_keeps_first_call_pending() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let state = mutation_signal::<i32, NetworkFailure>();
+        let (uc, release, _started) = Gated::new();
+
+        let mut first = Box::pin(controller.run_mutation(&uc, 1, state, RunOptions::default()));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(state.get_untracked().is_pending());
+
+        let mut second = Box::pin(controller.run_mutation(&uc, 2, state, RunOptions::default()));
+        assert_eq!(
+            futures::poll!(second.as_mut()),
+            std::task::Poll::Ready(None),
+            "refused while pending"
+        );
+        drop(second);
+        assert!(
+            state.get_untracked().is_pending(),
+            "a refused call must not reset the first call's Pending"
+        );
+
+        release.send(Ok(())).unwrap();
+        assert_eq!(first.await, Some(Ok(1)));
+        assert_eq!(state.get_untracked(), MutationState::Success(1));
+        assert_eq!(uc.attempts(), 1);
+        controller.dispose();
+    }
+
+    #[tokio::test]
+    async fn run_mutation_dropped_after_dispose_leaves_pending_untouched() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let state = mutation_signal::<i32, NetworkFailure>();
+        let (uc, release, _started) = Gated::new();
+
+        let mut call = Box::pin(controller.run_mutation(&uc, 1, state, RunOptions::default()));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        assert!(state.get_untracked().is_pending());
+
+        controller.dispose();
+        drop(call);
+        drop(release);
+        assert!(
+            state.get_untracked().is_pending(),
+            "no reset write after dispose"
+        );
+
+        // The Pending left from before the dispose is still honoured.
+        let refused = controller
+            .run_mutation(&Doubler, 3, state, RunOptions::default())
+            .await;
+        assert_eq!(refused, None);
+        assert!(state.get_untracked().is_pending());
+    }
+
+    #[tokio::test]
+    async fn run_mutation_completed_call_dropped_keeps_its_outcome() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let state = mutation_signal::<i32, NetworkFailure>();
+
+        let mut ok = Box::pin(controller.run_mutation(&Doubler, 2, state, RunOptions::default()));
+        assert_eq!(
+            futures::poll!(ok.as_mut()),
+            std::task::Poll::Ready(Some(Ok(4)))
+        );
+        drop(ok);
+        assert_eq!(state.get_untracked(), MutationState::Success(4));
+
+        let failing = CountingFail::new(NetworkFailure::new("boom"));
+        let mut failed = Box::pin(controller.run_mutation(
+            &failing,
+            NoParams,
+            state,
+            RunOptions {
+                emit_failure: false,
+                ..RunOptions::default()
+            },
+        ));
+        assert!(matches!(
+            futures::poll!(failed.as_mut()),
+            std::task::Poll::Ready(Some(Err(_)))
+        ));
+        drop(failed);
+        assert_eq!(
+            state.get_untracked(),
+            MutationState::Failed(NetworkFailure::new("boom"))
+        );
+        controller.dispose();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn run_mutation_use_case_panic_resets_pending_to_idle() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let state = mutation_signal::<i32, NetworkFailure>();
+
+        let call = controller.run_mutation(&Panicking, 1, state, RunOptions::default());
+        let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(call)).await;
+        assert!(outcome.is_err(), "the panic propagates to the caller");
+        assert_eq!(state.get_untracked(), MutationState::Idle);
+
+        let next = controller
+            .run_mutation(&Doubler, 3, state, RunOptions::default())
+            .await;
+        assert_eq!(next, Some(Ok(6)));
+        controller.dispose();
+    }
+
     // ---- watch --------------------------------------------------------------
 
     #[tokio::test(flavor = "current_thread")]
@@ -1978,6 +2305,109 @@ mod tests {
                 let _ = gate.send(());
                 pump().await;
                 assert_eq!(*vals.borrow(), vec![1]);
+                controller.dispose();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slot_cancel_from_on_data_stops_items_already_ready() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                ensure_executor();
+                let controller = ControllerCore::<NetworkFailure>::new();
+                let (failures, listener) = collector();
+                controller.failures().subscribe(listener).forget();
+                let slot = Rc::new(WatchSlot::new());
+                let values = Rc::new(RefCell::new(Vec::<u32>::new()));
+
+                // `Ticker` has every item ready at once: 1..=5, then a failure.
+                let (s, v) = (Rc::clone(&slot), Rc::clone(&values));
+                controller.watch_in(&slot, &Ticker, 5, move |x| {
+                    v.borrow_mut().push(x);
+                    s.cancel();
+                });
+                pump().await;
+
+                assert_eq!(*values.borrow(), vec![1], "exactly one item delivered");
+                assert!(
+                    failures.lock().unwrap().is_empty(),
+                    "the cancelled watch emits no later failure either"
+                );
+                assert!(!slot.is_active());
+                assert_eq!(controller.watches.lock().unwrap().len(), 0);
+                controller.dispose();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn watch_in_switch_from_on_data_silences_old_stream() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                ensure_executor();
+                let controller = Rc::new(ControllerCore::<NetworkFailure>::new());
+                let (failures, listener) = collector();
+                controller.failures().subscribe(listener).forget();
+                let slot = Rc::new(WatchSlot::new());
+                let a_vals = Rc::new(RefCell::new(Vec::<u32>::new()));
+                let b_vals = Rc::new(RefCell::new(Vec::<u32>::new()));
+                let switched = Rc::new(std::cell::Cell::new(false));
+
+                let (c, s, a, b, sw) = (
+                    Rc::clone(&controller),
+                    Rc::clone(&slot),
+                    Rc::clone(&a_vals),
+                    Rc::clone(&b_vals),
+                    Rc::clone(&switched),
+                );
+                controller.watch_in(&slot, &Ticker, 5, move |x| {
+                    a.borrow_mut().push(x);
+                    if !sw.replace(true) {
+                        let b = Rc::clone(&b);
+                        c.watch_in(&s, &Ticker, 2, move |y| b.borrow_mut().push(y));
+                    }
+                });
+                pump().await;
+
+                assert_eq!(*a_vals.borrow(), vec![1], "nothing further from A");
+                assert_eq!(*b_vals.borrow(), vec![1, 2], "B's items arrive");
+                assert_eq!(
+                    *failures.lock().unwrap(),
+                    vec![NetworkFailure::new("tick lost")],
+                    "only B's trailing failure is emitted"
+                );
+                controller.dispose();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn watch_handle_cancel_from_on_data_stops_items_already_ready() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                ensure_executor();
+                let controller = ControllerCore::<NetworkFailure>::new();
+                let (failures, listener) = collector();
+                controller.failures().subscribe(listener).forget();
+                let values = Rc::new(RefCell::new(Vec::<u32>::new()));
+                let holder = Rc::new(RefCell::new(None::<WatchHandle>));
+
+                let (v, h) = (Rc::clone(&values), Rc::clone(&holder));
+                let handle = controller.watch(&Ticker, 5, move |x| {
+                    v.borrow_mut().push(x);
+                    if let Some(handle) = h.borrow().as_ref() {
+                        handle.cancel();
+                    }
+                });
+                // The driver is not polled until the executor is pumped, so the
+                // handle is in place before the first `on_data`.
+                *holder.borrow_mut() = Some(handle);
+                pump().await;
+
+                assert_eq!(*values.borrow(), vec![1], "exactly one item delivered");
+                assert!(failures.lock().unwrap().is_empty());
+                assert_eq!(controller.watches.lock().unwrap().len(), 0);
                 controller.dispose();
             })
             .await;
