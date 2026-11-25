@@ -9,7 +9,10 @@
 //!   operations (via [`crate::activity::ActivityTracker`]);
 //! - a dependency-free [`FailureSink`] of failure events (after retries are
 //!   exhausted) for global error handling (snackbars, logging, analytics);
-//! - per-call [`RetryPolicy`] retries with only the *final* failure emitted;
+//! - per-call [`RetryPolicy`] retries with only the *final* failure emitted,
+//!   and a retry loop that stops as soon as the controller is disposed;
+//! - latest-wins loading into one signal across overlapping calls, via
+//!   [`ControllerCore::run_latest_into`] and a shared [`LatestGate`];
 //! - lifecycle cleanup: everything registered with
 //!   [`on_dispose`](ControllerCore::on_dispose) or subscribed with
 //!   [`watch`](ControllerCore::watch) is torn down (LIFO) by
@@ -47,6 +50,7 @@ use reactive_graph::traits::{GetUntracked, Set, Update};
 use crate::activity::ActivityTracker;
 use crate::async_state::{AsyncState, to_reloading};
 use crate::failure::Failure;
+use crate::latest::LatestGate;
 use crate::retry::RetryPolicy;
 use crate::use_case::{StreamUseCase, UseCase};
 
@@ -343,16 +347,30 @@ impl<F: Failure + Clone> ControllerCore<F> {
     /// only when `opts.emit_failure` is `true` and the controller is not
     /// disposed.
     ///
+    /// # Dispose stops the retry loop
+    ///
+    /// After every failed attempt the loop checks
+    /// [`is_disposed`](Self::is_disposed) first: if the controller has been
+    /// disposed, that attempt's `Err` is returned immediately — no backoff
+    /// sleep, no further attempt, and nothing emitted on the [`FailureSink`].
+    /// The flag is checked again after each backoff sleep, before the next
+    /// attempt, so a `dispose()` that lands during a retry wait also ends the
+    /// loop with the last failure. An attempt that is already executing when
+    /// `dispose()` lands is not cancelled; it runs to completion, and on
+    /// success its value is returned as usual. A live controller's behaviour
+    /// is unaffected.
+    ///
     /// # Dispose race (narrow, accepted)
     ///
-    /// The `!is_disposed()` gate on failure emission is an unsynchronized read,
-    /// not a lock: a `dispose()` on another thread that lands *between* this
+    /// Every `is_disposed()` check above is an unsynchronized read, not a
+    /// lock: a `dispose()` on another thread that lands *between* the final
     /// check and the `emit` can still deliver one final failure to listeners
-    /// that were live when the check ran. This is a deliberately accepted
-    /// limitation — the hot path takes no lock to coordinate emission with
-    /// disposal. Signal writes never race this way: every `run_into` write to
-    /// the caller's signal goes through `try_*`, so a post-dispose write is an
-    /// inert no-op regardless of ordering.
+    /// that were live when the check ran, and one that lands between the
+    /// post-sleep check and the next `execute` lets that one attempt start.
+    /// This is a deliberately accepted limitation — the hot path takes no lock
+    /// to coordinate with disposal. Signal writes never race this way: every
+    /// `run_into` write to the caller's signal goes through `try_*`, so a
+    /// post-dispose write is an inert no-op regardless of ordering.
     pub async fn run<U>(
         &self,
         uc: &U,
@@ -376,8 +394,17 @@ impl<F: Failure + Clone> ControllerCore<F> {
             match uc.execute(params.clone()).await {
                 Ok(value) => return Ok(value),
                 Err(failure) => {
+                    // A disposed controller neither waits, retries nor emits.
+                    if self.is_disposed() {
+                        return Err(failure);
+                    }
                     if attempt < opts.retry.max_attempts && opts.retry.should_retry(&failure) {
                         crate::time::sleep(opts.retry.delay_for(attempt)).await;
+                        // Disposed during the backoff wait: stop before the
+                        // next attempt.
+                        if self.is_disposed() {
+                            return Err(failure);
+                        }
                         attempt += 1;
                         continue;
                     }
@@ -415,31 +442,109 @@ impl<F: Failure + Clone> ControllerCore<F> {
         U::Params: Clone,
         U::Output: Clone + Send + Sync + 'static,
     {
-        // Snapshot the value to carry as `stale` on failure, then flip to the
-        // reloading/loading state — both gated on liveness.
-        let prev_value = if self.is_disposed() {
-            None
-        } else {
-            into.try_get_untracked()
-                .and_then(|state| state.value().cloned())
+        let prev_value = self.enter_loading(into);
+        let result = self.run(uc, params, opts).await;
+        if !self.is_disposed() {
+            settle(into, &result, prev_value);
+        }
+        result
+    }
+
+    /// Like [`run_into`](Self::run_into), but latest-wins across overlapping
+    /// calls that share `gate`: only the most recently started call may write
+    /// its outcome into `into`.
+    ///
+    /// When several loads target the same signal and can overlap (a query
+    /// re-issued before the previous one returned, a refresh racing another
+    /// refresh), they may complete out of order. Routing all of them through
+    /// this method with one shared [`LatestGate`] guarantees the signal ends
+    /// at the result of the call that was started last, no matter which
+    /// finishes last.
+    ///
+    /// Each call:
+    ///
+    /// 1. takes a ticket from `gate` (making every earlier call's ticket
+    ///    stale), then flips `into` to [`AsyncState::Reloading`] /
+    ///    [`AsyncState::Loading`] exactly as `run_into` does;
+    /// 2. runs `uc` through [`run`](Self::run) — activity tracking and retry
+    ///    (including the dispose-aware retry loop) behave exactly as there —
+    ///    with failure emission suppressed internally;
+    /// 3. when the use case finishes, if its ticket is still current and the
+    ///    controller is not disposed, writes [`AsyncState::Data`] or
+    ///    [`AsyncState::Error`] (carrying the pre-call value as `stale`)
+    ///    exactly as `run_into` does, and on failure emits it on the
+    ///    [`FailureSink`] only if `opts.emit_failure` is `true`;
+    /// 4. if the ticket is stale — a newer call started, or
+    ///    [`LatestGate::invalidate`] was called — writes nothing to `into`
+    ///    and emits nothing.
+    ///
+    /// In every case the use case's own `Result` is returned to the caller,
+    /// so a superseded call can still be observed directly.
+    ///
+    /// Unlike `run_into`, where the final failure is emitted before `into` is
+    /// written, here `into` is written first and the failure emitted after.
+    ///
+    /// # Races (narrow, accepted)
+    ///
+    /// The ticket check and the following write are not one atomic step. On a
+    /// multi-threaded runtime, a newer call that both starts *and* completes
+    /// between an older call's successful ticket check and its write can be
+    /// overwritten by that older result. On single-threaded targets (including
+    /// `wasm32`) no other call can run in that window, so the guarantee is
+    /// exact. The dispose gate on emission has the same narrow race described
+    /// on [`run`](Self::run).
+    pub async fn run_latest_into<U>(
+        &self,
+        uc: &U,
+        params: U::Params,
+        into: RwSignal<AsyncState<U::Output, F>>,
+        gate: &LatestGate,
+        opts: RunOptions<F>,
+    ) -> Result<U::Output, F>
+    where
+        U: UseCase<Failure = F>,
+        U::Params: Clone,
+        U::Output: Clone + Send + Sync + 'static,
+    {
+        let ticket = gate.begin();
+        let prev_value = self.enter_loading(into);
+
+        // Emission is decided here, after the ticket check, so a superseded
+        // call never reaches the sink.
+        let emit_failure = opts.emit_failure;
+        let opts = RunOptions {
+            emit_failure: false,
+            ..opts
         };
+        let result = self.run(uc, params, opts).await;
+
+        if ticket.is_current() && !self.is_disposed() {
+            settle(into, &result, prev_value);
+            if let (Err(failure), true) = (&result, emit_failure) {
+                self.failures.emit(failure);
+            }
+        }
+        result
+    }
+
+    /// The pre-run half of [`run_into`](Self::run_into) /
+    /// [`run_latest_into`](Self::run_latest_into): snapshots the value `into`
+    /// currently holds (to carry as `stale` on failure), then flips `into` to
+    /// the reloading/loading state. Both steps are skipped once disposed.
+    fn enter_loading<T>(&self, into: RwSignal<AsyncState<T, F>>) -> Option<T>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        if self.is_disposed() {
+            return None;
+        }
+        let prev_value = into
+            .try_get_untracked()
+            .and_then(|state| state.value().cloned());
         if !self.is_disposed() {
             into.try_update(|state| *state = to_reloading(state));
         }
-
-        let result = self.run(uc, params, opts).await;
-
-        if !self.is_disposed() {
-            let next = match &result {
-                Ok(value) => AsyncState::Data(value.clone()),
-                Err(failure) => AsyncState::Error {
-                    failure: failure.clone(),
-                    stale: prev_value,
-                },
-            };
-            into.try_set(next);
-        }
-        result
+        prev_value
     }
 
     /// Subscribes to the stream `uc` produces for `params`, forwarding each
@@ -607,6 +712,26 @@ impl<F: Failure + Clone> ControllerCore<F> {
     }
 }
 
+/// The post-run half of [`ControllerCore::run_into`] /
+/// [`ControllerCore::run_latest_into`]: writes `Data` on success or
+/// `Error { stale: prev_value }` on failure into `into`, via `try_set` so a
+/// disposed signal is an inert no-op. Callers gate it on liveness (and, for
+/// `run_latest_into`, on the ticket).
+fn settle<T, F>(into: RwSignal<AsyncState<T, F>>, result: &Result<T, F>, prev_value: Option<T>)
+where
+    T: Clone + Send + Sync + 'static,
+    F: Failure + Clone,
+{
+    let next = match result {
+        Ok(value) => AsyncState::Data(value.clone()),
+        Err(failure) => AsyncState::Error {
+            failure: failure.clone(),
+            stale: prev_value,
+        },
+    };
+    into.try_set(next);
+}
+
 impl<F: Failure + Clone> Default for ControllerCore<F> {
     fn default() -> Self {
         Self::new()
@@ -618,7 +743,7 @@ mod tests {
     use super::*;
     use crate::async_state::async_state_signal;
     use crate::failure::fixtures::{NetworkFailure, ValidationFailure};
-    use crate::use_case::fixtures::{Doubler, Failing, Flaky, Slow, Ticker};
+    use crate::use_case::fixtures::{Doubler, Failing, Flaky, Gated, Slow, Ticker};
     use crate::use_case::{NoParams, UseCaseStream};
     use futures::stream::{self, StreamExt};
     use reactive_graph::traits::GetUntracked;
@@ -851,6 +976,68 @@ mod tests {
         controller.dispose();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_dispose_during_first_attempt_stops_retry_and_emits_nothing() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+
+        let c = Arc::clone(&controller);
+        let u = Arc::clone(&uc);
+        let handle = tokio::spawn(async move { c.run(&*u, 7, opts_retry(5)).await });
+
+        // The first attempt is parked on the gate: dispose now, then let that
+        // attempt fail with a retryable failure.
+        started.await.unwrap();
+        controller.dispose();
+        release.send(Err(NetworkFailure::new("down"))).unwrap();
+
+        assert_eq!(handle.await.unwrap(), Err(NetworkFailure::new("down")));
+        assert_eq!(uc.attempts(), 1, "no retry attempt after dispose");
+        assert!(
+            failures.lock().unwrap().is_empty(),
+            "no failure emitted after dispose"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_dispose_during_attempt_still_returns_its_success() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+
+        let c = Arc::clone(&controller);
+        let u = Arc::clone(&uc);
+        let handle = tokio::spawn(async move { c.run(&*u, 7, opts_retry(5)).await });
+
+        started.await.unwrap();
+        controller.dispose();
+        release.send(Ok(())).unwrap();
+
+        assert_eq!(handle.await.unwrap(), Ok(7), "in-flight attempt completes");
+        assert_eq!(uc.attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_live_controller_retries_to_max_and_emits_one_final_failure() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let uc = CountingFail::new(NetworkFailure::new("down"));
+
+        let result = controller.run(&uc, NoParams, opts_retry(5)).await;
+        assert_eq!(result, Err(NetworkFailure::new("down")));
+        assert_eq!(uc.attempts(), 5, "live controller uses every attempt");
+        assert_eq!(
+            failures.lock().unwrap().len(),
+            1,
+            "exactly one final failure emitted"
+        );
+        controller.dispose();
+    }
+
     // ---- run_into -----------------------------------------------------------
 
     #[tokio::test(flavor = "multi_thread")]
@@ -952,6 +1139,291 @@ mod tests {
             other => panic!("expected Error without stale, got {other:?}"),
         }
         controller.dispose();
+    }
+
+    // ---- run_latest_into ----------------------------------------------------
+
+    type IntState = RwSignal<AsyncState<i32, NetworkFailure>>;
+
+    /// Spawns one `run_latest_into` call of `uc` with `param` onto the
+    /// multi-threaded test runtime.
+    fn spawn_latest(
+        controller: &Arc<ControllerCore<NetworkFailure>>,
+        uc: &Arc<Gated>,
+        param: i32,
+        state: IntState,
+        gate: &LatestGate,
+        opts: RunOptions<NetworkFailure>,
+    ) -> tokio::task::JoinHandle<Result<i32, NetworkFailure>> {
+        let c = Arc::clone(controller);
+        let u = Arc::clone(uc);
+        let g = gate.clone();
+        tokio::spawn(async move { c.run_latest_into(&*u, param, state, &g, opts).await })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_latest_into_newest_call_wins_when_completing_first() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let state = async_state_signal::<i32, NetworkFailure>();
+        let gate = LatestGate::new();
+        let (uc1, release1, started1) = Gated::new();
+        let (uc2, release2, started2) = Gated::new();
+        let (uc1, uc2) = (Arc::new(uc1), Arc::new(uc2));
+
+        let h1 = spawn_latest(&controller, &uc1, 1, state, &gate, RunOptions::default());
+        started1.await.unwrap();
+        let h2 = spawn_latest(&controller, &uc2, 2, state, &gate, RunOptions::default());
+        started2.await.unwrap();
+        assert_eq!(state.get_untracked(), AsyncState::Loading);
+
+        // Call 2 completes first and publishes.
+        release2.send(Ok(())).unwrap();
+        assert_eq!(h2.await.unwrap(), Ok(2));
+        assert_eq!(state.get_untracked(), AsyncState::Data(2));
+
+        // Call 1 completes last: its result is returned but not published.
+        release1.send(Ok(())).unwrap();
+        assert_eq!(h1.await.unwrap(), Ok(1), "caller still sees its own result");
+        assert_eq!(
+            state.get_untracked(),
+            AsyncState::Data(2),
+            "superseded call must not overwrite the newer result"
+        );
+        assert!(!controller.is_loading().get_untracked());
+        controller.dispose();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_latest_into_superseded_failure_is_neither_written_nor_emitted() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let state = async_state_signal::<i32, NetworkFailure>();
+        let gate = LatestGate::new();
+        let (uc1, release1, started1) = Gated::new();
+        let (uc2, release2, started2) = Gated::new();
+        let (uc1, uc2) = (Arc::new(uc1), Arc::new(uc2));
+
+        let h1 = spawn_latest(&controller, &uc1, 1, state, &gate, RunOptions::default());
+        started1.await.unwrap();
+        let h2 = spawn_latest(&controller, &uc2, 2, state, &gate, RunOptions::default());
+        started2.await.unwrap();
+
+        release2.send(Ok(())).unwrap();
+        assert_eq!(h2.await.unwrap(), Ok(2));
+        assert_eq!(state.get_untracked(), AsyncState::Data(2));
+
+        release1.send(Err(NetworkFailure::new("late"))).unwrap();
+        assert_eq!(h1.await.unwrap(), Err(NetworkFailure::new("late")));
+        assert_eq!(
+            state.get_untracked(),
+            AsyncState::Data(2),
+            "superseded failure leaves the signal untouched"
+        );
+        assert!(
+            failures.lock().unwrap().is_empty(),
+            "superseded failure is not emitted"
+        );
+        controller.dispose();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_latest_into_invalidate_makes_in_flight_completion_a_no_op() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let state = async_state_signal::<i32, NetworkFailure>();
+        let gate = LatestGate::new();
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+
+        let handle = spawn_latest(&controller, &uc, 7, state, &gate, RunOptions::default());
+        started.await.unwrap();
+        gate.invalidate();
+        release.send(Ok(())).unwrap();
+
+        assert_eq!(handle.await.unwrap(), Ok(7));
+        assert_eq!(
+            state.get_untracked(),
+            AsyncState::Loading,
+            "invalidated completion writes nothing"
+        );
+        controller.dispose();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_latest_into_invalidated_failure_is_not_emitted() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let state = async_state_signal::<i32, NetworkFailure>();
+        let gate = LatestGate::new();
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+
+        let handle = spawn_latest(&controller, &uc, 7, state, &gate, RunOptions::default());
+        started.await.unwrap();
+        gate.invalidate();
+        release.send(Err(NetworkFailure::new("down"))).unwrap();
+
+        assert!(handle.await.unwrap().is_err());
+        assert_eq!(state.get_untracked(), AsyncState::Loading);
+        assert!(failures.lock().unwrap().is_empty());
+        controller.dispose();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_latest_into_single_call_drives_loading_to_data() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let state = async_state_signal::<i32, NetworkFailure>();
+        let gate = LatestGate::new();
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+
+        let handle = spawn_latest(&controller, &uc, 7, state, &gate, RunOptions::default());
+        started.await.unwrap();
+        assert_eq!(state.get_untracked(), AsyncState::Loading);
+        assert!(controller.is_loading().get_untracked(), "activity tracked");
+
+        release.send(Ok(())).unwrap();
+        assert_eq!(handle.await.unwrap(), Ok(7));
+        assert_eq!(state.get_untracked(), AsyncState::Data(7));
+        assert!(!controller.is_loading().get_untracked());
+        controller.dispose();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_latest_into_single_call_reloads_with_stale_data_visible() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let state = async_state_signal::<i32, NetworkFailure>();
+        let gate = LatestGate::new();
+
+        controller
+            .run_latest_into(&Doubler, 3, state, &gate, RunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(state.get_untracked(), AsyncState::Data(6));
+
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+        let handle = spawn_latest(&controller, &uc, 7, state, &gate, RunOptions::default());
+        started.await.unwrap();
+        assert_eq!(state.get_untracked(), AsyncState::Reloading(6));
+
+        release.send(Ok(())).unwrap();
+        assert_eq!(handle.await.unwrap(), Ok(7));
+        assert_eq!(state.get_untracked(), AsyncState::Data(7));
+        controller.dispose();
+    }
+
+    #[tokio::test]
+    async fn run_latest_into_single_failure_carries_stale_and_emits() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let state = async_state_signal::<i32, NetworkFailure>();
+        let gate = LatestGate::new();
+
+        controller
+            .run_latest_into(&Doubler, 3, state, &gate, RunOptions::default())
+            .await
+            .unwrap();
+
+        let result = controller
+            .run_latest_into(
+                &Flaky::new(99),
+                NoParams,
+                state,
+                &gate,
+                RunOptions::default(),
+            )
+            .await;
+        assert!(result.is_err());
+        match state.get_untracked() {
+            AsyncState::Error { stale, .. } => assert_eq!(stale, Some(6)),
+            other => panic!("expected Error with stale, got {other:?}"),
+        }
+        assert_eq!(
+            failures.lock().unwrap().len(),
+            1,
+            "current failure is emitted once"
+        );
+        controller.dispose();
+    }
+
+    #[tokio::test]
+    async fn run_latest_into_emit_failure_false_keeps_failure_local() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let state = async_state_signal::<i32, NetworkFailure>();
+        let gate = LatestGate::new();
+
+        let opts = RunOptions {
+            emit_failure: false,
+            ..Default::default()
+        };
+        let result = controller
+            .run_latest_into(&Flaky::new(99), NoParams, state, &gate, opts)
+            .await;
+        assert!(result.is_err());
+        match state.get_untracked() {
+            AsyncState::Error { stale, .. } => assert_eq!(stale, None),
+            other => panic!("expected Error without stale, got {other:?}"),
+        }
+        assert!(failures.lock().unwrap().is_empty());
+        controller.dispose();
+    }
+
+    #[tokio::test]
+    async fn run_latest_into_retries_like_run() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let state = async_state_signal::<i32, NetworkFailure>();
+        let gate = LatestGate::new();
+        let uc = Flaky::new(2);
+
+        let result = controller
+            .run_latest_into(&uc, NoParams, state, &gate, opts_retry(3))
+            .await;
+        assert_eq!(result, Ok(5));
+        assert_eq!(uc.attempts(), 3);
+        assert_eq!(state.get_untracked(), AsyncState::Data(5));
+        assert!(failures.lock().unwrap().is_empty());
+        assert!(!controller.is_loading().get_untracked());
+        controller.dispose();
+    }
+
+    #[tokio::test]
+    async fn run_latest_into_after_dispose_leaves_signal_untouched() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let state = async_state_signal::<i32, NetworkFailure>();
+        let gate = LatestGate::new();
+        controller.dispose();
+
+        let result = controller
+            .run_latest_into(&Doubler, 3, state, &gate, RunOptions::default())
+            .await;
+        assert_eq!(result, Ok(6), "the use case still runs");
+        assert_eq!(state.get_untracked(), AsyncState::Loading);
+
+        let result = controller
+            .run_latest_into(
+                &Flaky::new(99),
+                NoParams,
+                state,
+                &gate,
+                RunOptions::default(),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            state.get_untracked(),
+            AsyncState::Loading,
+            "signal untouched after dispose"
+        );
+        assert!(failures.lock().unwrap().is_empty());
     }
 
     // ---- watch --------------------------------------------------------------

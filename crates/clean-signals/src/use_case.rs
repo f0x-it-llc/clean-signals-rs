@@ -255,6 +255,82 @@ pub mod fixtures {
         }
     }
 
+    /// Echoes its `i32` param, but only once a test releases it — the
+    /// parameterised, outcome-controllable sibling of [`Slow`].
+    ///
+    /// [`Gated::new`] returns the fixture together with:
+    ///
+    /// - a release `Sender`: sending `Ok(())` makes the gated call resolve to
+    ///   `Ok(param)`, sending `Err(failure)` makes it resolve to
+    ///   `Err(failure)`; dropping the sender unsent counts as `Ok(())`;
+    /// - a started `Receiver` that fires the moment the first `execute` is
+    ///   entered, before it parks on the gate — race-free proof that a
+    ///   `ControllerCore` call has already performed its synchronous
+    ///   pre-execute work (activity, state flip, ticket), with no wall-clock
+    ///   wait.
+    ///
+    /// Only the first `execute` call is gated; any later call (e.g. a retry
+    /// attempt) resolves immediately to `Ok(param)`. Every call is counted and
+    /// exposed through [`Gated::attempts`], so a test can prove exactly how
+    /// many attempts were made.
+    pub struct Gated {
+        gate: Mutex<Option<futures::channel::oneshot::Receiver<Result<(), NetworkFailure>>>>,
+        started: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+        attempts: AtomicU32,
+    }
+
+    impl Gated {
+        /// Creates the fixture, its release sender, and its started receiver
+        /// (see the type docs).
+        pub fn new() -> (
+            Self,
+            futures::channel::oneshot::Sender<Result<(), NetworkFailure>>,
+            futures::channel::oneshot::Receiver<()>,
+        ) {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let (started_tx, started_rx) = futures::channel::oneshot::channel();
+            (
+                Self {
+                    gate: Mutex::new(Some(rx)),
+                    started: Mutex::new(Some(started_tx)),
+                    attempts: AtomicU32::new(0),
+                },
+                tx,
+                started_rx,
+            )
+        }
+
+        /// Total number of times `execute` has been called so far.
+        pub fn attempts(&self) -> u32 {
+            self.attempts.load(Ordering::SeqCst)
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    impl UseCase for Gated {
+        type Params = i32;
+        type Output = i32;
+        type Failure = NetworkFailure;
+
+        async fn execute(&self, params: i32) -> Result<i32, NetworkFailure> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some(started_tx) = self.started.lock().unwrap().take() {
+                // Best-effort: a dropped receiver (test doesn't care) is fine.
+                let _ = started_tx.send(());
+            }
+            let rx = self.gate.lock().unwrap().take();
+            match rx {
+                Some(rx) => match rx.await {
+                    Ok(Err(failure)) => Err(failure),
+                    // Released with `Ok(())`, or the sender was dropped.
+                    Ok(Ok(())) | Err(_) => Ok(params),
+                },
+                None => Ok(params),
+            }
+        }
+    }
+
     /// Stream fixture: yields `Ok(1)..=Ok(n)` then a trailing
     /// `Err(NetworkFailure("tick lost"))` and terminates — a finite stream that
     /// ends in a failure item. `n` is supplied as the `execute` params.
@@ -309,7 +385,7 @@ pub mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::{Counting, Doubler, Failing, Flaky, Slow, Ticker};
+    use super::fixtures::{Counting, Doubler, Failing, Flaky, Gated, Slow, Ticker};
     use super::*;
     use crate::failure::fixtures::NetworkFailure;
     use futures::stream::StreamExt;
@@ -346,6 +422,32 @@ mod tests {
 
         tx.send(()).expect("receiver must still be alive");
         assert_eq!(handle.await.unwrap(), Ok(5));
+    }
+
+    #[tokio::test]
+    async fn gated_echoes_param_once_released_and_signals_start() {
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+        let u = Arc::clone(&uc);
+        let handle = tokio::spawn(async move { u.execute(7).await });
+
+        started.await.expect("execute must signal start");
+        release.send(Ok(())).expect("receiver must still be alive");
+        assert_eq!(handle.await.unwrap(), Ok(7));
+
+        // Later calls are not gated.
+        assert_eq!(uc.execute(8).await, Ok(8));
+        assert_eq!(uc.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn gated_fails_with_the_released_failure() {
+        let (uc, release, _started) = Gated::new();
+        release
+            .send(Err(NetworkFailure::new("down")))
+            .expect("receiver must still be alive");
+        assert_eq!(uc.execute(1).await, Err(NetworkFailure::new("down")));
+        assert_eq!(uc.attempts(), 1);
     }
 
     #[tokio::test]

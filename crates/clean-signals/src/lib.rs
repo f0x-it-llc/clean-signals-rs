@@ -10,7 +10,9 @@
 //! them through [`run`](ControllerCore::run) /
 //! [`run_into`](ControllerCore::run_into) / [`watch`](ControllerCore::watch),
 //! providing ref-counted loading, per-call retries, failures-as-events, and
-//! lifecycle-scoped cleanup.
+//! lifecycle-scoped cleanup. Overlapping loads into one signal can be made
+//! latest-wins with a [`LatestGate`] and
+//! [`run_latest_into`](ControllerCore::run_latest_into).
 //!
 //! # Example
 //!
@@ -77,6 +79,7 @@ pub mod activity;
 pub mod async_state;
 pub mod controller;
 pub mod failure;
+pub mod latest;
 pub mod retry;
 pub mod time;
 pub mod use_case;
@@ -102,6 +105,7 @@ pub use activity::{ActivityGuard, ActivityTracker};
 pub use async_state::{AsyncState, ResultExt, async_state_signal, to_reloading};
 pub use controller::{ControllerCore, FailureSink, RunOptions, Subscription, WatchHandle};
 pub use failure::Failure;
+pub use latest::{LatestGate, LatestTicket};
 pub use retry::RetryPolicy;
 pub use time::sleep;
 pub use use_case::{NoParams, StreamUseCase, UseCase, UseCaseStream};
