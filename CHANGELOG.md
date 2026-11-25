@@ -20,9 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-operation state for writes.
 - `ControllerCore::run_mutation`: runs a write while tracking it in a
   `MutationState` signal and refuses (returns `None`) a second call while one
-  is pending.
+  is pending. It is cancel-safe: a call whose future is dropped, or whose use
+  case panics, returns the signal from `Pending` to `Idle` on a live
+  controller.
 - `WatchSlot` and `ControllerCore::watch_in`: hold at most one live stream
-  watch; starting a new one cancels the previous.
+  watch; starting a new one cancels the previous. A watch cancelled or
+  replaced from inside its own `on_data` stops delivery immediately.
 - `testing` module (`test_owner`, `pump`, `run_local`) behind the new, off by
   default `testing` feature (native targets only; implies `test-fixtures`).
 - `Gated` fixture in the `test-fixtures` fixtures module: a parameterised use
@@ -40,9 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AsyncView` prop `stale_on_error`: keeps previous data visible beneath the
   error view when a refresh fails.
 
-### Fixed
+### Changed
 
-- `ControllerCore::run` no longer retries after the controller is disposed.
+- `ControllerCore::run` (and the helpers built on it) no longer retries a
+  failed use case after the controller is disposed, and no longer emits that
+  call's final failure; code that relied on a failure event after dispose must
+  not.
 
 ## [0.1.0] - 2026-10-02
 

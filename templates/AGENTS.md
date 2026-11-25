@@ -115,7 +115,11 @@ src/features/<feature>/
   never a hand-rolled "ignore stale result" flag.
 - Every write behind a button goes through `core.run_mutation(..)` with a
   `MutationState` signal (`mutation_signal()`) owned by the same controller; a
-  `None` result means the call was refused because one is already pending.
+  `None` result means the call was refused because one is already pending, not
+  that the write succeeded.
+- Write a mutation signal only through `run_mutation`, never by hand.
+- A retry policy on `run_mutation` re-sends the write; set one only for
+  idempotent writes.
 - A stream whose parameter changes is followed with `core.watch_in(&slot, ..)`
   and a `WatchSlot`, never by cancelling handles by hand.
 - Polling that performs a request uses `use_polling`, not `use_interval`

@@ -12,7 +12,7 @@ failures-as-events — built on Leptos's own reactive primitives
 
 | Crate | Responsibility |
 |-------|---------------|
-| `crates/clean-signals` | Core framework: `Failure`, `UseCase`/`StreamUseCase`, `RetryPolicy`, `time::sleep`, `ActivityTracker`, `AsyncState`, `ControllerCore`, `LatestGate`, `MutationState`, `WatchSlot`, and the opt-in `testing` module. Reactivity-aware but DOM-free — depends only on `reactive_graph`, `any_spawner`, `async-trait`, `futures`. Never imports leptos. |
+| `crates/clean-signals` | Core framework: `Failure`, `UseCase`/`StreamUseCase`, `RetryPolicy`, `time::sleep`, `ActivityTracker`, `AsyncState`, `ControllerCore`, `LatestGate`, `MutationState`, `WatchSlot`, and the opt-in `testing` module. Reactivity-aware but DOM-free — depends on `reactive_graph`, `any_spawner`, `async-trait`, `futures`, `thiserror`, plus `tokio` (`time` feature) on non-wasm32 targets and `gloo-timers` on wasm32. The opt-in `testing` feature additionally enables `tokio/rt` and `any_spawner/tokio`; it is native-only and must not be enabled for wasm32 builds. Never imports leptos. |
 | `crates/clean-signals-leptos` | Leptos 0.8 integration: component-scoped controller lifecycle (`use_controller`), `AsyncView`, failure listening, `use_polling`/`use_interval`, `dispatch`, `use_controller_with_load`. `AsyncView` takes an opt-in `stale_on_error` prop that keeps previous data visible under a failed refresh. The only crate permitted to depend on `leptos`. |
 | `examples/team-demo` | CSR Leptos app exercising both crates end to end: a small team-roster feature slice. |
 | `examples/team-demo-ssr` | The same team-roster feature slice as an SSR + hydrate (axum) Leptos app — demonstrates the architecture is render-mode-agnostic; see "SSR Applications" below. |
@@ -62,14 +62,23 @@ crate is portable to the browser target without pulling in DOM APIs.
   - `run_latest_into` — `run_into` guarded by a `LatestGate`: a call whose
     ticket was superseded (or invalidated) writes nothing and emits nothing,
     so overlapping loads end at the one started last. The signal is written
-    before the failure is emitted.
+    before the failure is emitted. After `LatestGate::invalidate`, or when the
+    newest call is dropped, nothing settles the signal: the caller writes a
+    state or starts another call.
   - `run_mutation` — single-flight write tracked in a `MutationState` signal;
     returns `None` (use case not run, subscribers not notified) if the signal
-    is already `Pending`, else `Some(result)`.
+    is already `Pending`, else `Some(result)`; `None` means refused, not
+    success. The signal is written only through `run_mutation`. A call whose
+    future is dropped, or whose use case panics, returns the signal from
+    `Pending` to `Idle` on a live controller. A retry policy re-sends the
+    write, so use one only for idempotent writes.
   - `watch` — subscribe a `StreamUseCase`, forwarding items to a callback;
     aborted immediately on dispose.
   - `watch_in` — `watch` into a `WatchSlot` holding at most one live watch;
-    starting a new one cancels the previous.
+    starting a new one cancels the previous. Cancelling or replacing a watch
+    from inside its own `on_data` stops delivery immediately (exact on
+    single-threaded targets; a cross-thread cancel may let one more item
+    through).
   - `dispose` — idempotent; runs registered cleanups LIFO, aborts all watches,
     disposes the activity tracker; all framework signal writes after dispose
     are inert (see Data Flow).
@@ -78,8 +87,8 @@ crate is portable to the browser target without pulling in DOM APIs.
   `is_current` is checked when an operation finishes. Reactive-system-agnostic.
 - **`MutationState<T, F>`** — `Idle | Pending | Success(T) | Failed(F)` per
   operation (created with `mutation_signal`). `Success`/`Failed` are not locks.
-  A dispose mid-flight leaves it `Pending`, so a signal belongs to the
-  controller that runs it.
+  A dispose mid-flight (unlike a dropped call) leaves it `Pending`, so a
+  signal belongs to the controller that runs it.
 - **`WatchSlot`** — holder for at most one live `WatchHandle`.
 - **`testing`** (feature `testing`, native targets only, implies
   `test-fixtures`) — `test_owner`, `pump`, `run_local`: owner, executor and
@@ -105,7 +114,8 @@ crate is portable to the browser target without pulling in DOM APIs.
    `try_update` so any write racing a teardown (an in-flight `.await`
    completing after `dispose()`) becomes a silent no-op instead of a panic.
    The retry loop in `run` also stops once the controller is disposed, rather
-   than sleeping and re-executing.
+   than sleeping and re-executing, and a disposed controller emits no final
+   failure.
 
 ## Design Rationale
 

@@ -104,14 +104,20 @@ Route these through `ControllerCore` instead of hand-rolling guards:
   loads, a poll plus a manual refresh. Only the newest call writes the signal.
   The signal is written before the failure is emitted, and the ticket check
   and write are not atomic on multi-threaded runtimes (exact on single-threaded
-  targets including `wasm32`).
+  targets including `wasm32`). After `LatestGate::invalidate`, or when the
+  newest call is dropped, nothing settles the signal: write a state yourself or
+  start another call.
 - **`run_mutation` + a controller-owned `MutationState`** for every write
-  behind a button. `None` means refused because already `Pending`. A signal
-  belongs to the controller that runs it: a dispose mid-flight leaves it
-  `Pending`.
+  behind a button. `None` means refused because already `Pending`, not
+  success. Write the signal only through `run_mutation`. A dropped call or a
+  panicking use case returns it from `Pending` to `Idle` on a live controller
+  (the write may still have happened); a dispose mid-flight leaves it
+  `Pending`, so a signal belongs to the controller that runs it. A retry
+  policy re-sends the write: use one only for idempotent writes.
 - **`watch_in` + a `WatchSlot`** for a stream whose parameter changes; the
-  previous watch is cancelled. A `WatchSlot::cancel` from another thread can
-  miss a watch being installed (exact on single-threaded targets).
+  previous watch is cancelled. Cancelling or replacing a watch from inside its
+  own `on_data` stops delivery immediately. A `WatchSlot::cancel` from another
+  thread can miss a watch being installed (exact on single-threaded targets).
 - **`use_polling`, not `use_interval`,** for anything that performs a request:
   it awaits each call, so ticks never overlap.
 
