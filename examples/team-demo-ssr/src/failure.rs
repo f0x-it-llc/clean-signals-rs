@@ -19,6 +19,9 @@ pub enum TeamFailure {
     /// Input rejected by domain rules (e.g. an empty/too-short name). Not
     /// retryable — retrying with the same bad input would just fail again.
     Validation(String),
+    /// The requested entity does not exist. Carries no payload on purpose: the
+    /// transport's response body is never shown to the user.
+    NotFound,
 }
 
 impl fmt::Display for TeamFailure {
@@ -26,6 +29,7 @@ impl fmt::Display for TeamFailure {
         match self {
             TeamFailure::Network(msg) => write!(f, "network error: {msg}"),
             TeamFailure::Validation(msg) => write!(f, "validation error: {msg}"),
+            TeamFailure::NotFound => write!(f, "not found"),
         }
     }
 }
@@ -35,6 +39,7 @@ impl Failure for TeamFailure {
         match self {
             TeamFailure::Network(_) => "Connection problem — please try again.".to_string(),
             TeamFailure::Validation(msg) => msg.clone(),
+            TeamFailure::NotFound => "That member could not be found.".to_string(),
         }
     }
 
@@ -59,5 +64,12 @@ mod tests {
         let f = TeamFailure::Validation("Name cannot be empty.".to_string());
         assert!(!f.is_retryable());
         assert_eq!(f.user_message(), "Name cannot be empty.");
+    }
+
+    #[test]
+    fn not_found_is_not_retryable_with_a_fixed_user_message() {
+        let f = TeamFailure::NotFound;
+        assert!(!f.is_retryable());
+        assert_eq!(f.user_message(), "That member could not be found.");
     }
 }

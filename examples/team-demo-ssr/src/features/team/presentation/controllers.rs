@@ -7,7 +7,8 @@ use crate::features::team::domain::entities::Member;
 use crate::features::team::domain::repositories::TeamRepository;
 use crate::features::team::domain::use_cases::{LoadTeam, UpdateMember, UpdateMemberParams};
 use clean_signals::{
-    AsyncState, ControllerCore, FailureSink, NoParams, RetryPolicy, RunOptions, async_state_signal,
+    AsyncState, ControllerCore, FailureSink, MutationState, NoParams, RetryPolicy, RunOptions,
+    async_state_signal, mutation_signal,
 };
 // `reactive_graph` isn't a direct dependency of this crate — its signal
 // types and traits are reached the same way the `clean-signals-leptos`
@@ -22,8 +23,9 @@ use std::time::Duration;
 /// View model for the team list screen.
 ///
 /// Fine-grained state: [`Self::members`] holds the async list, [`Self::query`]
-/// the search text, and [`Self::filtered`] is derived from both — only
-/// widgets reading the signal that actually changed rebuild.
+/// the search text, [`Self::filtered`] is derived from both, and
+/// [`Self::rename_state`] tracks the in-flight rename — only widgets reading
+/// the signal that actually changed rebuild.
 pub struct TeamController {
     core: ControllerCore<TeamFailure>,
     load_team: LoadTeam,
@@ -35,6 +37,11 @@ pub struct TeamController {
     /// Members matching [`Self::query`]; empty while [`Self::members`] has no
     /// value yet.
     pub filtered: Memo<Vec<Member>>,
+    /// Outcome of the rename operation. `Pending` while a rename is in
+    /// flight (the page disables its save control on it); owned by this
+    /// controller, because a mutation signal must not outlive or be shared
+    /// across controllers.
+    pub rename_state: RwSignal<MutationState<Member, TeamFailure>>,
 }
 
 impl TeamController {
@@ -64,6 +71,7 @@ impl TeamController {
             members,
             query,
             filtered,
+            rename_state: mutation_signal::<Member, TeamFailure>(),
         }
     }
 
@@ -85,24 +93,26 @@ impl TeamController {
             .await;
     }
 
-    /// Renames a member. Validation failures (empty/too-short name) are
-    /// non-retryable and surface on [`Self::failures`] like any other
-    /// failure — the caller never needs to inspect the `Result` for error
-    /// handling, only to react to success.
+    /// Renames a member. Single-flight: while a rename is pending
+    /// ([`Self::rename_state`]), a further call is refused and does nothing.
+    /// Validation failures (empty/too-short name) are non-retryable and
+    /// surface on [`Self::failures`] like any other failure — the caller never
+    /// needs to inspect a `Result`, only to read [`Self::rename_state`].
     pub async fn rename(&self, id: String, name: String) {
         let result = self
             .core
-            .run(
+            .run_mutation(
                 &self.update_member,
                 UpdateMemberParams { id, name },
+                self.rename_state,
                 RunOptions::default(),
             )
             .await;
 
         // The failure path was already routed to the failure sink by
-        // `core.run` above; here we only need to react to success by
-        // patching the already-loaded list in place.
-        if let Ok(updated) = result {
+        // `run_mutation`; here we only react to success by patching the
+        // already-loaded list in place. `None` means the call was refused.
+        if let Some(Ok(updated)) = result {
             self.members.try_update(|state| {
                 if let AsyncState::Data(all) | AsyncState::Reloading(all) = state
                     && let Some(existing) = all.iter_mut().find(|m| m.id == updated.id)
@@ -127,37 +137,26 @@ impl AsRef<ControllerCore<TeamFailure>> for TeamController {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use clean_signals::Failure;
-    use leptos::prelude::{GetUntracked, Owner, Set};
+    use clean_signals::testing::{pump, run_local};
+    use leptos::prelude::{GetUntracked, Set};
+    use std::rc::Rc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
-
-    /// SSR/hydrate builds activate `reactive_graph`'s `sandboxed-arenas`
-    /// feature (pulled transitively by leptos_axum's integration utils), so
-    /// signals must be created under an active `Owner`/arena — otherwise
-    /// `RwSignal::new`/`async_state_signal()` panic with "no Arena is active".
-    /// The CSR demo (csr feature) never activates that feature and needs none
-    /// of this; this owner setup is the *only* difference between these tests
-    /// and the CSR demo's identical controller tests, and it exercises no
-    /// SSR-specific controller behaviour. `#[tokio::test]` runs on a
-    /// current-thread runtime, so the thread-local owner set here stays active
-    /// across every `.await`. Keep the returned `Owner` bound for the whole
-    /// test so its arena is not torn down early.
-    fn ssr_test_owner() -> Owner {
-        let owner = Owner::new();
-        owner.set();
-        owner
-    }
+    use tokio::sync::Notify;
 
     /// A fake repository whose `list_members` fails a configurable number of
     /// times before succeeding — proves the controller's retry policy
-    /// absorbs exactly that many failures.
+    /// absorbs exactly that many failures. `update_member_name` counts its
+    /// calls and waits on `gate` so a test can hold a rename in flight.
     struct FlakyRepo {
         fail_times: u32,
         attempts: AtomicU32,
+        updates: AtomicU32,
+        gate: Option<Notify>,
         members: Vec<Member>,
     }
 
@@ -175,11 +174,21 @@ mod tests {
             Self {
                 fail_times,
                 attempts: AtomicU32::new(0),
+                updates: AtomicU32::new(0),
+                gate: None,
                 members: vec![
                     member("u1", "Ava Chen"),
                     member("u2", "Bruno Costa"),
                     member("u3", "Chidi Okafor"),
                 ],
+            }
+        }
+
+        /// A repo whose renames block until the gate is notified.
+        fn gated() -> Self {
+            Self {
+                gate: Some(Notify::new()),
+                ..Self::new(0)
             }
         }
     }
@@ -201,98 +210,160 @@ mod tests {
             id: String,
             name: String,
         ) -> Result<Member, TeamFailure> {
+            self.updates.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
             Ok(member(&id, &name))
         }
     }
 
-    #[tokio::test]
-    async fn load_absorbs_two_flaky_failures_then_succeeds() {
-        let _owner = ssr_test_owner();
-        let repo = Arc::new(FlakyRepo::new(2));
-        let controller =
-            TeamController::new(Arc::clone(&repo) as Arc<dyn TeamRepository + Send + Sync>);
+    #[test]
+    fn load_absorbs_two_flaky_failures_then_succeeds() {
+        run_local(async {
+            let repo = Arc::new(FlakyRepo::new(2));
+            let controller =
+                TeamController::new(Arc::clone(&repo) as Arc<dyn TeamRepository + Send + Sync>);
 
-        controller.load().await;
+            controller.load().await;
 
-        assert_eq!(
-            repo.attempts.load(Ordering::SeqCst),
-            3,
-            "retry absorbed exactly 2 failures"
-        );
-        assert!(controller.members.get_untracked().has_value());
-        controller.core.dispose();
+            assert_eq!(
+                repo.attempts.load(Ordering::SeqCst),
+                3,
+                "retry absorbed exactly 2 failures"
+            );
+            assert!(controller.members.get_untracked().has_value());
+            controller.core.dispose();
+        });
     }
 
-    #[tokio::test]
-    async fn filtered_memo_narrows_on_query_change() {
-        let _owner = ssr_test_owner();
-        let repo: Arc<dyn TeamRepository + Send + Sync> = Arc::new(FlakyRepo::new(0));
-        let controller = TeamController::new(repo);
-        controller.load().await;
+    #[test]
+    fn filtered_memo_narrows_on_query_change() {
+        run_local(async {
+            let repo: Arc<dyn TeamRepository + Send + Sync> = Arc::new(FlakyRepo::new(0));
+            let controller = TeamController::new(repo);
+            controller.load().await;
 
-        assert_eq!(
-            controller.filtered.get_untracked().len(),
-            3,
-            "unfiltered shows all"
-        );
+            assert_eq!(
+                controller.filtered.get_untracked().len(),
+                3,
+                "unfiltered shows all"
+            );
 
-        controller.query.set("bruno".to_string());
-        let filtered = controller.filtered.get_untracked();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].id, "u2");
+            controller.query.set("bruno".to_string());
+            let filtered = controller.filtered.get_untracked();
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].id, "u2");
 
-        controller.query.set("nonexistent".to_string());
-        assert!(controller.filtered.get_untracked().is_empty());
+            controller.query.set("nonexistent".to_string());
+            assert!(controller.filtered.get_untracked().is_empty());
 
-        controller.core.dispose();
+            controller.core.dispose();
+        });
     }
 
-    #[tokio::test]
-    async fn rename_with_empty_name_surfaces_validation_failure_via_sink() {
-        let _owner = ssr_test_owner();
-        let repo: Arc<dyn TeamRepository + Send + Sync> = Arc::new(FlakyRepo::new(0));
-        let controller = TeamController::new(repo);
+    #[test]
+    fn rename_with_empty_name_surfaces_validation_failure_via_sink() {
+        run_local(async {
+            let repo: Arc<dyn TeamRepository + Send + Sync> = Arc::new(FlakyRepo::new(0));
+            let controller = TeamController::new(repo);
 
-        let failures = Arc::new(Mutex::new(Vec::<TeamFailure>::new()));
-        let sink = Arc::clone(&failures);
-        controller
-            .failures()
-            .subscribe(move |f: &TeamFailure| sink.lock().unwrap().push(f.clone()))
-            .forget();
+            let failures = Arc::new(Mutex::new(Vec::<TeamFailure>::new()));
+            let sink = Arc::clone(&failures);
+            controller
+                .failures()
+                .subscribe(move |f: &TeamFailure| sink.lock().unwrap().push(f.clone()))
+                .forget();
 
-        controller.rename("u1".to_string(), "   ".to_string()).await;
+            controller.rename("u1".to_string(), "   ".to_string()).await;
 
-        let captured = failures.lock().unwrap();
-        assert_eq!(captured.len(), 1);
-        assert_eq!(
-            captured[0],
-            TeamFailure::Validation("Name cannot be empty.".to_string())
-        );
-        assert!(!captured[0].is_retryable());
+            {
+                let captured = failures.lock().unwrap();
+                assert_eq!(captured.len(), 1);
+                assert_eq!(
+                    captured[0],
+                    TeamFailure::Validation("Name cannot be empty.".to_string())
+                );
+                assert!(!captured[0].is_retryable());
+            }
+            assert_eq!(
+                controller.rename_state.get_untracked().failure(),
+                Some(&TeamFailure::Validation(
+                    "Name cannot be empty.".to_string()
+                ))
+            );
 
-        controller.core.dispose();
+            controller.core.dispose();
+        });
     }
 
-    #[tokio::test]
-    async fn rename_success_patches_the_loaded_list_in_place() {
-        let _owner = ssr_test_owner();
-        let repo = Arc::new(FlakyRepo::new(0));
-        let controller =
-            TeamController::new(Arc::clone(&repo) as Arc<dyn TeamRepository + Send + Sync>);
-        controller.load().await;
+    #[test]
+    fn rename_success_patches_the_loaded_list_in_place() {
+        run_local(async {
+            let repo = Arc::new(FlakyRepo::new(0));
+            let controller =
+                TeamController::new(Arc::clone(&repo) as Arc<dyn TeamRepository + Send + Sync>);
+            controller.load().await;
 
-        controller
-            .rename("u2".to_string(), "New Name".to_string())
-            .await;
+            controller
+                .rename("u2".to_string(), "New Name".to_string())
+                .await;
 
-        let members = controller.members.get_untracked();
-        let updated = members
-            .value()
-            .unwrap()
-            .iter()
-            .find(|m| m.id == "u2")
-            .unwrap();
-        assert_eq!(updated.name, "New Name");
-        controller.core.dispose();
+            let members = controller.members.get_untracked();
+            let updated = members
+                .value()
+                .unwrap()
+                .iter()
+                .find(|m| m.id == "u2")
+                .unwrap();
+            assert_eq!(updated.name, "New Name");
+            assert!(controller.rename_state.get_untracked().value().is_some());
+            controller.core.dispose();
+        });
+    }
+
+    #[test]
+    fn second_rename_while_pending_does_not_call_the_repository() {
+        run_local(async {
+            let repo = Arc::new(FlakyRepo::gated());
+            let controller = Rc::new(TeamController::new(
+                Arc::clone(&repo) as Arc<dyn TeamRepository + Send + Sync>
+            ));
+            controller.load().await;
+
+            let first = {
+                let c = Rc::clone(&controller);
+                tokio::task::spawn_local(async move {
+                    c.rename("u1".to_string(), "First Name".to_string()).await;
+                })
+            };
+            pump().await;
+            assert!(controller.rename_state.get_untracked().is_pending());
+            assert_eq!(repo.updates.load(Ordering::SeqCst), 1);
+
+            // Refused: resolves immediately and never reaches the repository.
+            controller
+                .rename("u2".to_string(), "Second Name".to_string())
+                .await;
+            assert_eq!(repo.updates.load(Ordering::SeqCst), 1);
+            assert!(controller.rename_state.get_untracked().is_pending());
+
+            repo.gate.as_ref().unwrap().notify_one();
+            first.await.unwrap();
+
+            assert_eq!(repo.updates.load(Ordering::SeqCst), 1);
+            assert!(controller.rename_state.get_untracked().value().is_some());
+            let members = controller.members.get_untracked();
+            let all = members.value().unwrap();
+            assert_eq!(
+                all.iter().find(|m| m.id == "u1").unwrap().name,
+                "First Name"
+            );
+            assert_eq!(
+                all.iter().find(|m| m.id == "u2").unwrap().name,
+                "Bruno Costa"
+            );
+            controller.core.dispose();
+        });
     }
 }

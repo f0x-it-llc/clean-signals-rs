@@ -10,7 +10,7 @@ use crate::features::team::domain::repositories::TeamRepository;
 use crate::features::team::presentation::components::member_row;
 use crate::features::team::presentation::controllers::TeamController;
 use clean_signals::Failure;
-use clean_signals_leptos::{AsyncView, use_controller, use_failure_listener};
+use clean_signals_leptos::{AsyncView, use_controller_with_load, use_failure_listener};
 use leptos::prelude::*;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,8 +19,12 @@ use std::sync::Arc;
 /// (`main.rs`) — constructor injection, never looked up by the page itself.
 #[component]
 pub fn TeamPage(repo: Arc<dyn TeamRepository + Send + Sync>) -> impl IntoView {
-    let controller =
-        use_controller::<TeamController, TeamFailure>(move || TeamController::new(repo));
+    // Builds the controller and kicks off the initial load once, on mount, on
+    // the client only (see `use_controller_with_load`).
+    let controller = use_controller_with_load::<TeamController, TeamFailure, _>(
+        move || TeamController::new(repo),
+        |c| async move { c.load().await },
+    );
 
     // Surface failures once, scoped to this page, as a simple text banner —
     // the idiomatic replacement for a hand-rolled snackbar per-failure-site.
@@ -29,20 +33,6 @@ pub fn TeamPage(repo: Arc<dyn TeamRepository + Send + Sync>) -> impl IntoView {
         use_failure_listener(c.failures(), move |f: TeamFailure| {
             banner.set(Some(f.user_message()));
         });
-    });
-
-    // Kick off the initial load once, on first mount. `spawn_local` is the
-    // unavoidable, minimal glue needed to invoke async work from synchronous
-    // component setup; `load()` itself is still fully routed through
-    // `ControllerCore::run_into`.
-    //
-    // Gate the controller read with `try_get_value()` to avoid panicking if
-    // the component unmounts before this spawned microtask runs (a disposal race).
-    leptos::task::spawn_local(async move {
-        let Some(c) = controller.try_get_value() else {
-            return;
-        };
-        c.load().await;
     });
 
     let members_state = controller.with_value(|c| c.members);

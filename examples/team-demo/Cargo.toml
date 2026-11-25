@@ -14,5 +14,6 @@ leptos = { workspace = true, features = ["csr"] }
 console_error_panic_hook = { workspace = true }
 
 [dev-dependencies]
+clean-signals = { workspace = true, features = ["testing"] }
 any_spawner = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }

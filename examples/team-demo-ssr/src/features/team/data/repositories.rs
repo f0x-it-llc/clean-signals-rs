@@ -53,9 +53,15 @@ impl TeamRepository for ServerFnTeamRepo {
 /// error (server error, dropped request/response, (de)serialization) is a
 /// transient [`TeamFailure::Network`], which the controller's `RetryPolicy`
 /// will absorb.
+///
+/// The store reports an unknown member id as [`ServerFnError::Args`] — the
+/// SSR analogue of the CSR demo's HTTP 404 — so that variant becomes the
+/// payload-free [`TeamFailure::NotFound`]: the server's message is dropped and
+/// never reaches a user-facing message.
 fn map_server_fn_error(err: ServerFnError) -> TeamFailure {
     match err {
-        ServerFnError::Args(msg) | ServerFnError::MissingArg(msg) => TeamFailure::Validation(msg),
+        ServerFnError::Args(_) => TeamFailure::NotFound,
+        ServerFnError::MissingArg(msg) => TeamFailure::Validation(msg),
         other => TeamFailure::Network(other.to_string()),
     }
 }
@@ -65,11 +71,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn args_error_maps_to_non_retryable_validation() {
+    fn args_error_maps_to_non_retryable_not_found_without_the_message() {
         use clean_signals::Failure;
         let failure = map_server_fn_error(ServerFnError::Args("no member u9".to_string()));
-        assert_eq!(failure, TeamFailure::Validation("no member u9".to_string()));
+        assert_eq!(failure, TeamFailure::NotFound);
         assert!(!failure.is_retryable());
+        assert!(!failure.user_message().contains("u9"));
+        assert!(!failure.to_string().contains("u9"));
     }
 
     #[test]

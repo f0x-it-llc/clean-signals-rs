@@ -48,10 +48,12 @@ impl TeamRepository for InMemoryTeamRepo {
 
 /// The single conversion site from the (simulated) transport error to the
 /// app's failure type — per `docs/CODE_STANDARDS.md`, no raw transport error
-/// may cross the repository boundary.
+/// may cross the repository boundary. A 404 becomes the payload-free
+/// [`TeamFailure::NotFound`]: the response body is deliberately dropped so it
+/// can never reach a user-facing message.
 fn map_transport_error(err: TransportError) -> TeamFailure {
     match err.status {
-        404 => TeamFailure::Validation(err.body),
+        404 => TeamFailure::NotFound,
         _ => TeamFailure::Network(err.body),
     }
 }
@@ -91,12 +93,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_member_name_maps_missing_id_to_validation_failure() {
+    async fn update_member_name_maps_missing_id_to_not_found_without_the_body() {
+        use clean_signals::Failure;
         let repo = InMemoryTeamRepo::new(Duration::from_millis(0), 0);
         let err = repo
             .update_member_name("nope".to_string(), "New Name".to_string())
             .await
             .unwrap_err();
-        assert!(matches!(err, TeamFailure::Validation(_)));
+        assert_eq!(err, TeamFailure::NotFound);
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn a_404_body_never_reaches_the_user_message() {
+        use clean_signals::Failure;
+        let err = map_transport_error(TransportError {
+            status: 404,
+            body: "secret-internal-detail".to_string(),
+        });
+        assert_eq!(err, TeamFailure::NotFound);
+        assert!(!err.user_message().contains("secret-internal-detail"));
+        assert!(!err.to_string().contains("secret-internal-detail"));
     }
 }
