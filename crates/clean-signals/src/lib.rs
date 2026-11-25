@@ -14,6 +14,13 @@
 //! latest-wins with a [`LatestGate`] and
 //! [`run_latest_into`](ControllerCore::run_latest_into).
 //!
+//! # Testing
+//!
+//! With the off-by-default `testing` cargo feature (native targets only),
+//! the `testing` module offers `test_owner`, `pump` and `run_local` so
+//! downstream tests need not hand-roll the owner / executor / `LocalSet`
+//! setup. The feature also implies `test-fixtures`.
+//!
 //! # Example
 //!
 //! ```rust
@@ -82,6 +89,8 @@ pub mod failure;
 pub mod latest;
 pub mod mutation;
 pub mod retry;
+#[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+pub mod testing;
 pub mod time;
 pub mod use_case;
 pub mod watch_slot;
