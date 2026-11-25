@@ -56,6 +56,10 @@ impl PollOptions {
 ///
 /// On non-wasm targets this is a no-op.
 ///
+/// Each tick awaits `f()` with no timeout, so a call that never returns stalls
+/// polling and keeps the task alive after unmount until it returns; callers
+/// put their own timeout inside `f`.
+///
 /// # Example
 ///
 /// ```rust,ignore
@@ -116,8 +120,8 @@ async fn run_polling<A, H, F, Fut>(
     Fut: Future<Output = ()>,
 {
     // A component that unmounted before the task was first polled gets no
-    // callback at all, and a hidden document defers the immediate call to the
-    // first visible tick.
+    // callback at all, and a hidden document skips the immediate call (polling
+    // then proceeds from the next tick).
     if options.immediate && alive() && !(options.pause_when_hidden && hidden()) {
         f().await;
     }

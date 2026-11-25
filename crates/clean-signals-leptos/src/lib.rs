@@ -34,7 +34,7 @@
 //!
 //! ```rust,ignore
 //! use clean_signals::{async_state_signal, AsyncState, ControllerCore, RunOptions};
-//! use clean_signals_leptos::{use_controller, use_interval, use_failure_listener, AsyncView};
+//! use clean_signals_leptos::{use_controller, use_failure_listener, use_polling, AsyncView, PollOptions};
 //! use leptos::prelude::*;
 //! use std::rc::Rc;
 //! use std::time::Duration;
@@ -76,12 +76,23 @@
 //!         });
 //!     });
 //!
-//!     // Poll every 8s; the loop stops automatically on unmount.
+//!     // Poll every 8s, awaiting each reload so slow requests never overlap;
+//!     // the loop stops automatically on unmount. `try_get_value` yields `None`
+//!     // once the controller is disposed, and the `Rc` is cloned out so no
+//!     // borrow is held across the await.
 //!     let poll = controller;
-//!     use_interval(Duration::from_secs(8), move || {
-//!         let c = poll.get_value();
-//!         leptos::task::spawn_local(c.reload());
-//!     });
+//!     use_polling(
+//!         Duration::from_secs(8),
+//!         PollOptions::default().pause_when_hidden(),
+//!         move || {
+//!             let c = poll.try_get_value();
+//!             async move {
+//!                 if let Some(c) = c {
+//!                     c.reload().await;
+//!                 }
+//!             }
+//!         },
+//!     );
 //!
 //!     let orders = controller.with_value(|c| c.orders);
 //!     view! {

@@ -27,10 +27,11 @@
 //!    `TeamFailure` at one conversion site. See `features::team::data`.
 //!
 //! 3. **Initial-load (SSR-shell) strategy.** The initial `controller.load()`
-//!    fires on the client **only** (a `wasm32`-target-gated `spawn_local` in
-//!    `presentation::pages`). The server renders the `AsyncState::Loading`
-//!    shell and never touches the transport, so the hydrated client DOM matches
-//!    the server-rendered HTML (no hydration mismatch). Everything else — the
+//!    fires on the client **only**: pages call `use_controller_with_load`, whose
+//!    load is skipped on non-wasm targets. The server renders the
+//!    `AsyncState::Loading` shell and never touches the transport, so the
+//!    hydrated client DOM matches the server-rendered HTML (no hydration
+//!    mismatch). Everything else — the
 //!    controller, use cases, entities, failure enum, retry policy, failure sink
 //!    — is identical to the CSR demo, byte for byte.
 //!

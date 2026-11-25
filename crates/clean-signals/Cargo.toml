@@ -14,7 +14,8 @@ test-fixtures = []
 # Forward reactive_graph's effects feature (needed for Effect::new to run in tests/CSR).
 effects = ["reactive_graph/effects"]
 # Native-only test helpers (`clean_signals::testing`): owner setup, executor
-# pumping and a one-call local runtime. Off by default; adds nothing on wasm32.
+# pumping and a one-call local runtime. Native-only test helpers; off by
+# default; do not enable it for wasm32 builds.
 testing = ["test-fixtures", "tokio/rt", "any_spawner/tokio"]
 
 [dependencies]

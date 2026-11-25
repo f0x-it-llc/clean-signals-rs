@@ -33,9 +33,12 @@ pub async fn fetch_team() -> Result<Vec<MemberDto>, TeamServerError> {
 }
 
 /// Renames the member with `id`, returning the updated wire row. Input
-/// validation (empty/too-short names) lives in the `UpdateMember` use case and
-/// never reaches this transport; the only application failure here is an unknown `id`,
-/// reported as [`TeamServerError::NotFound`].
+/// validation (empty/too-short names) lives in the `UpdateMember` use case in
+/// this demo, for brevity. A server function is a public HTTP endpoint that
+/// can be called directly, bypassing client-side use cases, so a real
+/// application must validate input and enforce authorization inside the
+/// server function itself. The only application failure here is an unknown
+/// `id`, reported as [`TeamServerError::NotFound`].
 #[server]
 pub async fn rename_member(id: String, name: String) -> Result<MemberDto, TeamServerError> {
     use super::store::TeamStore;
