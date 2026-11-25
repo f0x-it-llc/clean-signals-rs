@@ -21,15 +21,16 @@
 //!   and pause-while-hidden.
 //!
 //! Together they replace the hand-rolled patterns a raw-leptos page
-//! accumulates (a reference offender: cupline's `cl-dashboard/src/pages/orders.rs`
-//! — raw `RwSignal`s, an inline refetch `Effect`, a bespoke `spawn_local`
-//! polling loop with a manual alive-flag, and swallowed errors).
+//! accumulates (for example: raw `RwSignal`s, an inline refetch `Effect`, a
+//! bespoke `spawn_local` polling loop with a manual alive-flag, and swallowed
+//! errors).
 //!
 //! # The page-controller pattern, end to end
 //!
 //! A controller (view model) embeds a [`ControllerCore`](clean_signals::ControllerCore)
 //! by composition and exposes its state signals; the page wires it up with the
-//! helpers below. This is the "after" shape the `orders.rs` offender becomes:
+//! helpers below. This is the "after" shape a page takes once it stops
+//! repeating the hand-rolled patterns above:
 //!
 //! ```rust,ignore
 //! use clean_signals::{async_state_signal, AsyncState, ControllerCore, RunOptions};

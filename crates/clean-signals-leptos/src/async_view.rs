@@ -2,7 +2,7 @@
 //! [`AsyncState`] signal.
 //!
 //! Instead of hand-rolling `<Show when=… fallback=…>` plus a manual error
-//! branch on every page (the cupline `orders.rs` pattern), a controller's
+//! branch on every page (the per-page pattern this component replaces), a controller's
 //! `RwSignal<AsyncState<T, F>>` is handed to `<AsyncView>` once and the four
 //! states — loading, data, reloading, error — are mapped to views in one
 //! place:

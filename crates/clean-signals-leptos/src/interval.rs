@@ -1,7 +1,7 @@
 //! Component-scoped polling: run a callback every `period` until unmount.
 //!
-//! [`use_interval`] is the correct, done-once version of the loop cupline's
-//! `orders.rs` hand-rolls per page: a `spawn_local` loop that sleeps via the
+//! [`use_interval`] is the correct, done-once version of the loop pages tend
+//! to hand-roll: a `spawn_local` loop that sleeps via the
 //! framework's portable [`clean_signals::time::sleep`] and checks an
 //! alive-flag flipped in [`on_cleanup`](leptos::prelude::on_cleanup) so it
 //! stops the moment the component unmounts (no leaked timers, no callbacks
