@@ -13,6 +13,8 @@
 //!   and a retry loop that stops as soon as the controller is disposed;
 //! - latest-wins loading into one signal across overlapping calls, via
 //!   [`ControllerCore::run_latest_into`] and a shared [`LatestGate`];
+//! - per-operation, single-flight write state via
+//!   [`ControllerCore::run_mutation`] and [`MutationState`];
 //! - lifecycle cleanup: everything registered with
 //!   [`on_dispose`](ControllerCore::on_dispose) or subscribed with
 //!   [`watch`](ControllerCore::watch) is torn down (LIFO) by
@@ -51,6 +53,7 @@ use crate::activity::ActivityTracker;
 use crate::async_state::{AsyncState, to_reloading};
 use crate::failure::Failure;
 use crate::latest::LatestGate;
+use crate::mutation::MutationState;
 use crate::retry::RetryPolicy;
 use crate::use_case::{StreamUseCase, UseCase};
 
@@ -527,6 +530,83 @@ impl<F: Failure + Clone> ControllerCore<F> {
         result
     }
 
+    /// Runs a write through `uc`, tracking its lifecycle in `into` and
+    /// refusing to start a second one while the first is still in flight.
+    ///
+    /// - If `into` is currently [`MutationState::Pending`], returns `None`
+    ///   immediately: the use case is not executed and nothing is written.
+    /// - Otherwise sets `Pending`, runs `uc` through [`run`](Self::run) —
+    ///   so retry, activity tracking and failure emission behave exactly as
+    ///   configured by `opts` — then sets [`MutationState::Success`] or
+    ///   [`MutationState::Failed`] and returns `Some(result)`.
+    ///
+    /// `Success` and `Failed` are not locks: a later call starts again.
+    ///
+    /// A refused call (`None`) does not notify subscribers of `into`: the
+    /// check-and-set is a single atomic update that only marks the signal
+    /// changed when it actually writes `Pending`.
+    ///
+    /// Every write to `into` goes through `try_*` and is skipped once the
+    /// controller is disposed, so a controller disposed mid-flight leaves
+    /// the (possibly still-live, caller-owned) signal untouched. On a
+    /// disposed controller the use case still runs and its result is
+    /// returned, as with [`run_into`](Self::run_into).
+    ///
+    /// # Dispose
+    ///
+    /// - A dispose that lands while the mutation is in flight leaves `into`
+    ///   at `Pending`, because no write follows a dispose. A mutation signal
+    ///   therefore belongs to the controller that runs it and should not be
+    ///   reused by another controller.
+    /// - If the signal itself has been disposed, single-flight cannot apply:
+    ///   the use case runs and its result is returned.
+    /// - The disposed check and the `Pending` write are two steps, so on a
+    ///   multi-threaded runtime a dispose landing between them can leave
+    ///   `Pending` written. On single-threaded targets (including `wasm32`)
+    ///   no dispose can run in that window, so the behaviour is exact. The
+    ///   dispose gate on the completion write has the same narrow race
+    ///   described on [`run`](Self::run).
+    pub async fn run_mutation<U>(
+        &self,
+        uc: &U,
+        params: U::Params,
+        into: RwSignal<MutationState<U::Output, F>>,
+        opts: RunOptions<F>,
+    ) -> Option<Result<U::Output, F>>
+    where
+        U: UseCase<Failure = F>,
+        U::Params: Clone,
+        U::Output: Clone + Send + Sync + 'static,
+    {
+        if !self.is_disposed() {
+            // Check-and-set in one update so two callers cannot both pass.
+            // The conditional-notify form keeps a refused call silent.
+            let started = into.try_maybe_update(|state| {
+                if state.is_pending() {
+                    (false, false)
+                } else {
+                    *state = MutationState::Pending;
+                    (true, true)
+                }
+            });
+            if started == Some(false) {
+                return None;
+            }
+        } else if into.try_get_untracked().is_some_and(|s| s.is_pending()) {
+            // Disposed: never write, but still honour single-flight.
+            return None;
+        }
+
+        let result = self.run(uc, params, opts).await;
+        if !self.is_disposed() {
+            into.try_set(match &result {
+                Ok(value) => MutationState::Success(value.clone()),
+                Err(failure) => MutationState::Failed(failure.clone()),
+            });
+        }
+        Some(result)
+    }
+
     /// The pre-run half of [`run_into`](Self::run_into) /
     /// [`run_latest_into`](Self::run_latest_into): snapshots the value `into`
     /// currently holds (to carry as `stale` on failure), then flips `into` to
@@ -743,6 +823,7 @@ mod tests {
     use super::*;
     use crate::async_state::async_state_signal;
     use crate::failure::fixtures::{NetworkFailure, ValidationFailure};
+    use crate::mutation::mutation_signal;
     use crate::use_case::fixtures::{Doubler, Failing, Flaky, Gated, Slow, Ticker};
     use crate::use_case::{NoParams, UseCaseStream};
     use futures::stream::{self, StreamExt};
@@ -1424,6 +1505,211 @@ mod tests {
             "signal untouched after dispose"
         );
         assert!(failures.lock().unwrap().is_empty());
+    }
+
+    // ---- run_mutation -------------------------------------------------------
+
+    type MutState = RwSignal<MutationState<i32, NetworkFailure>>;
+
+    fn spawn_mutation(
+        controller: &Arc<ControllerCore<NetworkFailure>>,
+        uc: &Arc<Gated>,
+        param: i32,
+        state: MutState,
+        opts: RunOptions<NetworkFailure>,
+    ) -> tokio::task::JoinHandle<Option<Result<i32, NetworkFailure>>> {
+        let c = Arc::clone(controller);
+        let u = Arc::clone(uc);
+        tokio::spawn(async move { c.run_mutation(&*u, param, state, opts).await })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_mutation_drives_idle_pending_success() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let state = mutation_signal::<i32, NetworkFailure>();
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+        assert!(state.get_untracked().is_idle());
+
+        let h = spawn_mutation(&controller, &uc, 4, state, RunOptions::default());
+        started.await.unwrap();
+        assert!(state.get_untracked().is_pending());
+
+        release.send(Ok(())).unwrap();
+        assert_eq!(h.await.unwrap(), Some(Ok(4)));
+        assert_eq!(state.get_untracked(), MutationState::Success(4));
+        controller.dispose();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_mutation_drives_idle_pending_failed_and_emits_once() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let state = mutation_signal::<i32, NetworkFailure>();
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+
+        let h = spawn_mutation(&controller, &uc, 4, state, RunOptions::default());
+        started.await.unwrap();
+        assert!(state.get_untracked().is_pending());
+
+        release.send(Err(NetworkFailure::new("boom"))).unwrap();
+        assert_eq!(h.await.unwrap(), Some(Err(NetworkFailure::new("boom"))));
+        assert_eq!(
+            state.get_untracked(),
+            MutationState::Failed(NetworkFailure::new("boom"))
+        );
+        assert_eq!(*failures.lock().unwrap(), vec![NetworkFailure::new("boom")]);
+        controller.dispose();
+    }
+
+    #[tokio::test]
+    async fn run_mutation_emit_failure_false_keeps_failure_local() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let state = mutation_signal::<i32, NetworkFailure>();
+        let uc = Flaky::new(99);
+
+        let result = controller
+            .run_mutation(
+                &uc,
+                NoParams,
+                state,
+                RunOptions {
+                    emit_failure: false,
+                    ..RunOptions::default()
+                },
+            )
+            .await;
+        assert!(matches!(result, Some(Err(_))));
+        assert!(state.get_untracked().failure().is_some());
+        assert!(failures.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_mutation_second_call_while_pending_is_refused() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let state = mutation_signal::<i32, NetworkFailure>();
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+
+        let h = spawn_mutation(&controller, &uc, 1, state, RunOptions::default());
+        started.await.unwrap();
+
+        let second = controller
+            .run_mutation(&*uc, 2, state, RunOptions::default())
+            .await;
+        assert_eq!(second, None);
+        assert!(state.get_untracked().is_pending(), "state left pending");
+        assert_eq!(
+            uc.attempts(),
+            1,
+            "second call must not execute the use case"
+        );
+
+        release.send(Ok(())).unwrap();
+        assert_eq!(h.await.unwrap(), Some(Ok(1)));
+        assert_eq!(uc.attempts(), 1);
+        assert_eq!(state.get_untracked(), MutationState::Success(1));
+        controller.dispose();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_mutation_refused_call_leaves_signal_value_unchanged() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let state = mutation_signal::<i32, NetworkFailure>();
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+
+        let h = spawn_mutation(&controller, &uc, 1, state, RunOptions::default());
+        started.await.unwrap();
+        let before = state.get_untracked();
+
+        let refused = controller
+            .run_mutation(&*uc, 2, state, RunOptions::default())
+            .await;
+        assert_eq!(refused, None);
+        assert_eq!(state.get_untracked(), before);
+        assert_eq!(before, MutationState::Pending);
+
+        release.send(Ok(())).unwrap();
+        assert_eq!(h.await.unwrap(), Some(Ok(1)));
+        controller.dispose();
+    }
+
+    #[tokio::test]
+    async fn run_mutation_after_completion_runs_again() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let state = mutation_signal::<i32, NetworkFailure>();
+
+        let r = controller
+            .run_mutation(&Doubler, 2, state, RunOptions::default())
+            .await;
+        assert_eq!(r, Some(Ok(4)));
+        assert_eq!(state.get_untracked(), MutationState::Success(4));
+
+        // Success is not a lock.
+        let r = controller
+            .run_mutation(&Doubler, 5, state, RunOptions::default())
+            .await;
+        assert_eq!(r, Some(Ok(10)));
+        assert_eq!(state.get_untracked(), MutationState::Success(10));
+
+        // Neither is Failed.
+        let failed = mutation_signal::<i32, NetworkFailure>();
+        let flaky = Flaky::new(1);
+        let r = controller
+            .run_mutation(&flaky, NoParams, failed, RunOptions::default())
+            .await;
+        assert!(matches!(r, Some(Err(_))));
+        assert!(failed.get_untracked().failure().is_some());
+        let r = controller
+            .run_mutation(&flaky, NoParams, failed, RunOptions::default())
+            .await;
+        assert!(matches!(r, Some(Ok(_))));
+        assert!(failed.get_untracked().value().is_some());
+    }
+
+    #[tokio::test]
+    async fn run_mutation_after_dispose_leaves_signal_untouched() {
+        let controller = ControllerCore::<NetworkFailure>::new();
+        let (failures, listener) = collector();
+        controller.failures().subscribe(listener).forget();
+        let state = mutation_signal::<i32, NetworkFailure>();
+        controller.dispose();
+
+        let r = controller
+            .run_mutation(&Doubler, 3, state, RunOptions::default())
+            .await;
+        assert_eq!(r, Some(Ok(6)), "the use case still runs");
+        assert_eq!(state.get_untracked(), MutationState::Idle);
+
+        let r = controller
+            .run_mutation(&Flaky::new(99), NoParams, state, RunOptions::default())
+            .await;
+        assert!(matches!(r, Some(Err(_))));
+        assert_eq!(state.get_untracked(), MutationState::Idle);
+        assert!(failures.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_mutation_dispose_mid_flight_leaves_pending_untouched() {
+        let controller = Arc::new(ControllerCore::<NetworkFailure>::new());
+        let state = mutation_signal::<i32, NetworkFailure>();
+        let (uc, release, started) = Gated::new();
+        let uc = Arc::new(uc);
+
+        let h = spawn_mutation(&controller, &uc, 8, state, RunOptions::default());
+        started.await.unwrap();
+        controller.dispose();
+        release.send(Ok(())).unwrap();
+        assert_eq!(h.await.unwrap(), Some(Ok(8)));
+        assert!(
+            state.get_untracked().is_pending(),
+            "no completion write after dispose"
+        );
     }
 
     // ---- watch --------------------------------------------------------------
