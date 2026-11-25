@@ -12,8 +12,8 @@ failures-as-events — built on Leptos's own reactive primitives
 
 | Crate | Responsibility |
 |-------|---------------|
-| `crates/clean-signals` | Core framework: `Failure`, `UseCase`/`StreamUseCase`, `RetryPolicy`, `time::sleep`, `ActivityTracker`, `AsyncState`, `ControllerCore`. Reactivity-aware but DOM-free — depends only on `reactive_graph`, `any_spawner`, `async-trait`, `futures`. Never imports leptos. |
-| `crates/clean-signals-leptos` | Leptos 0.8 integration: component-scoped controller lifecycle (`use_controller`), `AsyncView`, failure listening, an interval helper. The only crate permitted to depend on `leptos`. |
+| `crates/clean-signals` | Core framework: `Failure`, `UseCase`/`StreamUseCase`, `RetryPolicy`, `time::sleep`, `ActivityTracker`, `AsyncState`, `ControllerCore`, `LatestGate`, `MutationState`, `WatchSlot`, and the opt-in `testing` module. Reactivity-aware but DOM-free — depends only on `reactive_graph`, `any_spawner`, `async-trait`, `futures`. Never imports leptos. |
+| `crates/clean-signals-leptos` | Leptos 0.8 integration: component-scoped controller lifecycle (`use_controller`), `AsyncView`, failure listening, `use_polling`/`use_interval`, `dispatch`, `use_controller_with_load`. `AsyncView` takes an opt-in `stale_on_error` prop that keeps previous data visible under a failed refresh. The only crate permitted to depend on `leptos`. |
 | `examples/team-demo` | CSR Leptos app exercising both crates end to end: a small team-roster feature slice. |
 | `examples/team-demo-ssr` | The same team-roster feature slice as an SSR + hydrate (axum) Leptos app — demonstrates the architecture is render-mode-agnostic; see "SSR Applications" below. |
 
@@ -59,11 +59,31 @@ crate is portable to the browser target without pulling in DOM APIs.
     failure (only) to the failure sink.
   - `run_into` — same, driving an `AsyncState` signal through
     Loading/Reloading → Data/Error.
+  - `run_latest_into` — `run_into` guarded by a `LatestGate`: a call whose
+    ticket was superseded (or invalidated) writes nothing and emits nothing,
+    so overlapping loads end at the one started last. The signal is written
+    before the failure is emitted.
+  - `run_mutation` — single-flight write tracked in a `MutationState` signal;
+    returns `None` (use case not run, subscribers not notified) if the signal
+    is already `Pending`, else `Some(result)`.
   - `watch` — subscribe a `StreamUseCase`, forwarding items to a callback;
     aborted immediately on dispose.
+  - `watch_in` — `watch` into a `WatchSlot` holding at most one live watch;
+    starting a new one cancels the previous.
   - `dispose` — idempotent; runs registered cleanups LIFO, aborts all watches,
     disposes the activity tracker; all framework signal writes after dispose
     are inert (see Data Flow).
+- **`LatestGate` / `LatestTicket`** — shared generation counter: `begin`
+  issues a ticket and stales all earlier ones, `invalidate` stales all;
+  `is_current` is checked when an operation finishes. Reactive-system-agnostic.
+- **`MutationState<T, F>`** — `Idle | Pending | Success(T) | Failed(F)` per
+  operation (created with `mutation_signal`). `Success`/`Failed` are not locks.
+  A dispose mid-flight leaves it `Pending`, so a signal belongs to the
+  controller that runs it.
+- **`WatchSlot`** — holder for at most one live `WatchHandle`.
+- **`testing`** (feature `testing`, native targets only, implies
+  `test-fixtures`) — `test_owner`, `pump`, `run_local`: owner, executor and
+  deterministic pump for native controller tests.
 - **`FailureSink<F>`** — dependency-free callback registry (no broadcast
   channel); `subscribe` returns an RAII `Subscription` that removes itself on
   drop.
@@ -78,10 +98,14 @@ crate is portable to the browser target without pulling in DOM APIs.
 3. A controller's `ControllerCore` calls the use case through `run`/`run_into`/
    `watch`, which layers on activity tracking, retry, and failure routing.
 4. `run_into` drives an `AsyncState<T, F>` signal that UI code reads
-   reactively; `watch` drives an arbitrary callback per stream item.
+   reactively (`run_latest_into` latest-wins, `run_mutation` into a
+   `MutationState`); `watch`/`watch_in` drive an arbitrary callback per stream
+   item.
 5. Post-dispose: `ControllerCore` and the signals it owns use `try_set`/
    `try_update` so any write racing a teardown (an in-flight `.await`
    completing after `dispose()`) becomes a silent no-op instead of a panic.
+   The retry loop in `run` also stops once the controller is disposed, rather
+   than sleeping and re-executing.
 
 ## Design Rationale
 
@@ -102,9 +126,10 @@ crate is portable to the browser target without pulling in DOM APIs.
 - **Failure fan-out without a channel dependency.** `FailureSink` (see Core
   Abstractions) is a plain callback registry, not a broadcast channel —
   keeps the core crate free of an async-channel dependency.
-- **Cancellation is drop-based, not token-based.** `watch`'s abort happens
-  when its `WatchHandle` (or the owning `ControllerCore`) is dropped — no
-  separate cancellation-token type to thread through call sites.
+- **Cancellation is explicit, not token-based.** A watch ends through
+  `WatchHandle::cancel`, replacement or `WatchSlot::cancel` (`watch_in`), or
+  the owning controller's `dispose`; dropping a `WatchHandle` does not cancel
+  it. There is no cancellation-token type to thread through call sites.
 
 ## SSR Applications
 
@@ -127,7 +152,8 @@ layer's transport change.
   `ServerFnError` to the app's `Failure` type — the same transport-error
   boundary discipline as the CSR demo.
 - **Initial-load strategy (SSR-shell).** The controller's initial load fires
-  on the client only, gated on the `wasm32` target rather than a feature —
+  on the client only through `use_controller_with_load` (`dispatch` is a
+  no-op on non-wasm targets, so it needs no feature gate) —
   the server renders the `AsyncState::Loading` shell and never touches the
   transport, since effects/loads don't run during a synchronous SSR render.
   That keeps the server-rendered HTML identical to what the
@@ -149,7 +175,13 @@ for the concrete diff.
 | `RetryPolicy<F>` | Declarative per-call retry policy |
 | `ActivityTracker` / `ActivityGuard` | Ref-counted loading state |
 | `AsyncState<T, F>` | UI-bound async data enum |
-| `ControllerCore<F>` | Owns activity, failures, cleanups; exposes `run`/`run_into`/`watch`/`dispose` |
+| `ControllerCore<F>` | Owns activity, failures, cleanups; exposes `run`/`run_into`/`run_latest_into`/`run_mutation`/`watch`/`watch_in`/`dispose` |
+| `LatestGate` / `LatestTicket` | Latest-wins guard for overlapping loads |
+| `MutationState<T, F>` | Per-write `Idle`/`Pending`/`Success`/`Failed` state |
+| `WatchSlot` | Holds at most one live stream watch |
+| `testing` (`test_owner`, `pump`, `run_local`) | Native test helpers behind the `testing` feature |
+| `PollOptions` / `use_polling` | Leptos: awaited, non-overlapping polling |
+| `dispatch` / `use_controller_with_load` | Leptos: client-only controller call / load on mount |
 | `FailureSink<F>` / `Subscription` | Failure event fan-out with RAII unsubscribe |
 | `RunOptions<F>` | Per-call knobs: retry policy, activity tracking, failure emission |
 

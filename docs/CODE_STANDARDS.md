@@ -95,6 +95,26 @@ Never duplicate these fixtures downstream — extend the shared `pub mod
 fixtures` in `crates/clean-signals` if a new one is needed by more than one
 test module.
 
+## Race-safe controller helpers
+
+Route these through `ControllerCore` instead of hand-rolling guards:
+
+- **`run_latest_into` + one shared `LatestGate`** for any load that can be
+  re-triggered while in flight: search, pagination, filters, selector-driven
+  loads, a poll plus a manual refresh. Only the newest call writes the signal.
+  The signal is written before the failure is emitted, and the ticket check
+  and write are not atomic on multi-threaded runtimes (exact on single-threaded
+  targets including `wasm32`).
+- **`run_mutation` + a controller-owned `MutationState`** for every write
+  behind a button. `None` means refused because already `Pending`. A signal
+  belongs to the controller that runs it: a dispose mid-flight leaves it
+  `Pending`.
+- **`watch_in` + a `WatchSlot`** for a stream whose parameter changes; the
+  previous watch is cancelled. A `WatchSlot::cancel` from another thread can
+  miss a watch being installed (exact on single-threaded targets).
+- **`use_polling`, not `use_interval`,** for anything that performs a request:
+  it awaits each call, so ticks never overlap.
+
 ## Anti-patterns
 
 **BAD** — calling a use case directly from a controller method, bypassing
@@ -116,9 +136,18 @@ error mode: `enum AppFailure { Unexpected(String) }`.
 - Controllers and use cases are tested natively (no DOM); every use case
   gets at least a happy-path and a failure-path test.
 - Never sleep to wait for async work to settle in a test; drive it
-  deterministically via `Executor::tick().await` instead (once per expected
-  async step).
-- Anything that drives `watch`/`spawn_local` needs a current-thread runtime +
-  `LocalSet` — a plain `#[tokio::test]` panics on `spawn_local`. See
-  `docs/DEVELOPMENT.md` for the exact recipe and the commands that run these
-  tests.
+  deterministically with `clean_signals::testing::pump().await` (a bounded
+  number of executor ticks) instead.
+- Use `clean_signals::testing` (enable the `testing` feature as a
+  dev-dependency; native targets only; implies `test-fixtures`) rather than a
+  hand-written recipe: `test_owner()` sets an active `Owner` (keep it alive for
+  the test), `run_local(fut)` runs a future on a current-thread runtime +
+  `LocalSet` with the executor initialised (so `watch`/`spawn_local` work), and
+  `pump().await` lets spawned tasks progress. A `Gated` fixture in
+  `test-fixtures` holds a call open until released, for deterministic race
+  tests. See `docs/DEVELOPMENT.md` for the commands.
+
+```toml
+[dev-dependencies]
+clean-signals = { workspace = true, features = ["testing"] }
+```

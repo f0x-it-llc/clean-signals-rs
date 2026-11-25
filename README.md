@@ -8,14 +8,16 @@ primitives (`reactive_graph`), so there is no second signals system to bridge.
 
 ```
 your app (CSR or SSR — the architecture is identical)
-   └── clean-signals-leptos     use_controller · AsyncView · use_failure_listener · use_interval
+   └── clean-signals-leptos     use_controller · AsyncView · use_failure_listener · use_polling
           └── clean-signals     Failure · UseCase · RetryPolicy · AsyncState · ControllerCore
+                                LatestGate · MutationState · WatchSlot
                  └── reactive_graph, any_spawner        (no DOM, no leptos)
 ```
 
 The layering is compile-time enforced: the core crate has no `leptos`
-dependency, and everything below the page components is testable in plain
-`#[tokio::test]`s — no browser, no DOM.
+dependency, and everything below the page components is testable natively — no browser, no
+DOM (plain `#[tokio::test]`s, or `clean_signals::testing::run_local` when
+spawned-local tasks such as `watch` are involved).
 
 ## What it gives you
 
@@ -31,11 +33,21 @@ dependency, and everything below the page components is testable in plain
   declarative `RetryPolicy` (only the final failure is ever emitted), an
   `AsyncState` that keeps stale data visible during refetches, and idempotent
   disposal that aborts in-flight watches.
+- **Races handled for you** — `run_latest_into` + `LatestGate` make
+  overlapping loads into one signal latest-wins; `run_mutation` +
+  `MutationState` give every write per-operation `Idle | Pending | Success |
+  Failed` state and refuse a second submit while one is in flight; `watch_in` +
+  `WatchSlot` keep at most one live stream watch when its parameter changes.
+- **Native test helpers** — the opt-in `testing` feature
+  (`clean_signals::testing`) packages the owner, executor and pump recipes.
 - **Leptos glue** — `use_controller` ties a controller's lifetime to the
   component (disposed on unmount), `AsyncView` renders an
   `AsyncState<T, F>` signal declaratively, `use_failure_listener` surfaces
-  failure events (snackbars, logging), `use_interval` polls safely and stops
-  on unmount.
+  failure events (snackbars, logging), `use_polling` awaits each request
+  before scheduling the next tick and stops on unmount (`use_interval` is the
+  synchronous variant), `dispatch` / `use_controller_with_load` run a
+  client-only controller call or initial load, and `AsyncView`'s
+  `stale_on_error` keeps previous data visible under a failed refresh.
 
 ## Quick start
 
@@ -78,7 +90,7 @@ Drive it from a controller, and wire the controller to a page:
 
 ```rust
 use clean_signals::{async_state_signal, AsyncState, ControllerCore, RetryPolicy, RunOptions};
-use clean_signals_leptos::{use_controller, use_failure_listener, AsyncView};
+use clean_signals_leptos::{use_controller_with_load, use_failure_listener, AsyncView};
 use leptos::prelude::*;
 use std::time::Duration;
 
@@ -105,8 +117,12 @@ impl AsRef<ControllerCore<TeamFailure>> for TeamController {
 
 #[component]
 fn TeamPage() -> impl IntoView {
-    // Built once; disposed automatically when the component unmounts.
-    let controller = use_controller::<TeamController, TeamFailure>(|| TeamController::new(/* repo */));
+    // Built once and loaded once on mount (client only); disposed
+    // automatically when the component unmounts.
+    let controller = use_controller_with_load::<TeamController, TeamFailure, _>(
+        || TeamController::new(/* repo */),
+        |c| async move { c.load().await },
+    );
     controller.with_value(|c| {
         use_failure_listener(c.core.failures(), |f| show_snackbar(f.user_message()));
     });
@@ -117,8 +133,8 @@ fn TeamPage() -> impl IntoView {
 
 Controllers are tested natively with hand-written fake repositories — retry
 absorption, loading transitions, stale-data reloads, and failure routing all
-assert without a browser. See `docs/DEVELOPMENT.md` for the two-line
-tokio/`Owner` test recipe.
+assert without a browser. Enable the `testing` feature for
+`clean_signals::testing` (see `docs/CODE_STANDARDS.md`).
 
 ## Examples
 
@@ -130,9 +146,8 @@ between them is the point:
 | [`examples/team-demo`](examples/team-demo) | CSR | `cd examples/team-demo && trunk serve --open` |
 | [`examples/team-demo-ssr`](examples/team-demo-ssr) | SSR + hydrate (axum) | compile/test-verified: `cargo test -p team-demo-ssr --features ssr` (see its rustdoc) |
 
-The domain and presentation layers are byte-identical across the two (one
-wasm-gated line excepted); only the composition roots and the repository
-transport (Leptos server functions in the SSR app) differ. That is the
+The domain and presentation layers are identical across the two; only the
+composition roots and the repository transport (Leptos server functions in the SSR app) differ. That is the
 framework's claim about render modes, demonstrated: same architecture, CSR or
 SSR.
 

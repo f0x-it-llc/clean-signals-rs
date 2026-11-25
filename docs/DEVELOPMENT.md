@@ -38,6 +38,9 @@ cargo test -p clean-signals
 # by the controller/leptos test suites
 cargo test -p clean-signals --features test-fixtures
 
+# The native test helpers (`clean_signals::testing`) and their doctests
+cargo test -p clean-signals --features testing
+
 # The reactive_graph/any_spawner environment-assumption suite
 # (kept permanently — re-run if you bump reactive_graph/any_spawner versions)
 cargo test -p clean-signals --test spike_reactive_graph
@@ -62,6 +65,10 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo check -p clean-signals --target wasm32-unknown-unknown
 ```
+
+CI (`.github/workflows/ci.yml`) runs fmt, clippy, the tests above (including
+`--features testing` and the SSR example with `--features ssr`) and three
+`wasm32` checks on every push to `master` and every pull request.
 
 ## Run the example apps
 
@@ -110,24 +117,10 @@ before suspecting a logic bug.
 ## Driving `watch`/`spawn_local` in tests
 
 `any_spawner::Executor::spawn_local` (what `ControllerCore::watch` uses)
-panics if called outside a `tokio::task::LocalSet` on a current-thread
-runtime. Copy this recipe verbatim for any test exercising `watch`:
-
-```rust
-#[tokio::test(flavor = "current_thread")]
-async fn my_watch_test() {
-    tokio::task::LocalSet::new().run_until(async {
-        any_spawner::Executor::init_tokio().ok(); // idempotent init
-        // ... construct controller, call watch(...) ...
-        any_spawner::Executor::tick().await; // deterministic pump — call once
-                                              // per expected async step, never sleep
-    }).await;
-}
-```
-
-`Executor::init_tokio()` is process-wide and first-writer-wins — always call
-it with `.ok()`, never assert it returns `Ok` (an earlier test in the same
-binary may have already set it).
+panics outside a `tokio::task::LocalSet` on a current-thread runtime. Use the
+`clean_signals::testing` helpers (feature `testing`) rather than assembling
+that by hand — see "Testing patterns" in `docs/CODE_STANDARDS.md`. Never
+sleep; `pump().await` is the deterministic wait.
 
 ## Workflow locations
 
@@ -139,9 +132,9 @@ binary may have already set it).
 ## Troubleshooting
 
 ### `spawn_local` panics in a test
-Missing the `LocalSet` + current-thread runtime — see the recipe above. A
-plain `#[tokio::test]` (multi-thread flavor, no `LocalSet`) always panics on
-`spawn_local`.
+Missing the `LocalSet` + current-thread runtime — wrap the test body in
+`clean_signals::testing::run_local`. A plain `#[tokio::test]` (multi-thread
+flavor, no `LocalSet`) always panics on `spawn_local`.
 
 ### An `Effect` never seems to fire
 See "The `effects` feature gotcha" above; also confirm you called
@@ -150,3 +143,22 @@ See "The `effects` feature gotcha" above; also confirm you called
 ### `cargo check --target wasm32-unknown-unknown` fails on `clean-signals`
 A leptos/DOM dependency leaked into the core crate — a layer-boundary bug,
 not a target-support bug. Check `Cargo.toml` and any new leptos `use`.
+
+## Release procedure
+
+Publishing is a manual maintainer step; nothing in CI or in an agent task
+publishes or tags.
+
+1. Run the definition-of-done commands above (plus `cargo fmt --all --
+   --check`) and make sure the tree is committed.
+2. Update `CHANGELOG.md` (Keep a Changelog format) and set the release
+   heading's date to the actual publish date.
+3. Bump `[workspace.package] version` and the `version` requirement of both
+   `clean-signals` and `clean-signals-leptos` under `[workspace.dependencies]`
+   in the root `Cargo.toml`.
+4. `cargo publish --dry-run -p clean-signals`
+5. `cargo publish -p clean-signals`
+6. Wait for the crates.io index to show the new version
+   (`clean-signals-leptos` cannot be verified until it does).
+7. `cargo publish -p clean-signals-leptos`
+8. `git tag vX.Y.Z` and `git push origin vX.Y.Z`.

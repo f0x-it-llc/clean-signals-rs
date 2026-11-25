@@ -1,7 +1,7 @@
 # Agent Instructions — clean-signals Clean Architecture (Rust/Leptos)
 
 > Copy this file into the root of every project built on
-> [clean-signals-rs](https://github.com/edstub/clean-signals-rs) as
+> [clean-signals-rs](https://github.com/f0x-it-llc/clean-signals-rs) as
 > `AGENTS.md` (and/or `CLAUDE.md` for Claude Code). Fill in the
 > `<project-specific>` sections at the bottom. The reference implementation
 > for every rule here is `examples/team-demo` in the clean-signals-rs repo —
@@ -109,6 +109,18 @@ src/features/<feature>/
   routing, and retries.
 - Retries are declared per call via `RunOptions { retry: RetryPolicy { .. },
   .. }`. Never hand-roll a retry loop.
+- Any load that can be re-triggered while in flight (search, pagination,
+  filters, selector-driven loads, a poll plus a manual refresh) goes through
+  `core.run_latest_into(..)` with one shared `LatestGate` per target signal —
+  never a hand-rolled "ignore stale result" flag.
+- Every write behind a button goes through `core.run_mutation(..)` with a
+  `MutationState` signal (`mutation_signal()`) owned by the same controller; a
+  `None` result means the call was refused because one is already pending.
+- A stream whose parameter changes is followed with `core.watch_in(&slot, ..)`
+  and a `WatchSlot`, never by cancelling handles by hand.
+- Polling that performs a request uses `use_polling`, not `use_interval`
+  (which is for synchronous callbacks): each tick is awaited, so requests never
+  overlap.
 - Register every owned cleanup with `core.on_dispose(...)`; `watch` handles
   auto-cancel on `core.dispose()`.
 - Controllers import signal types via **named** imports — `use
@@ -150,29 +162,26 @@ src/features/<feature>/
   apps — see the `data/` carve-out above.
 - Controllers and pages stay render-mode-agnostic: no `cfg(feature =
   "ssr")`/`cfg(feature = "hydrate")` in `presentation/`. The one sanctioned
-  render-mode conditional is target-gating (`#[cfg(target_arch =
-  "wasm32")]`) around the initial-load spawn, so the server renders the
-  loading shell and the client fires the load post-hydration. See
+  render-mode conditional is the initial load, which goes through
+  `use_controller_with_load` (or `dispatch` for event-driven calls); the load
+  (the `dispatch` call) is skipped on non-wasm targets, so the server renders the loading shell and the
+  client fires the load post-hydration. See
   `examples/team-demo-ssr` and `docs/ARCHITECTURE.md`'s "SSR Applications"
   section.
 
 ## Testing rules
 
 - Controllers are tested **natively** (no DOM) against fake repositories —
-  construct the controller directly, drive it with `futures::executor::block_on`
-  or `#[tokio::test]`, assert on signal values via `get_untracked()`.
+  construct the controller directly and assert on signal values via
+  `get_untracked()`.
 - Every use case gets a test for its failure path, not just its happy path.
-- Anything exercising `watch`/`spawn_local` needs the current-thread +
-  `LocalSet` recipe from `clean-signals-rs`'s `docs/CODE_STANDARDS.md` — a
-  plain `#[tokio::test]` panics on `spawn_local`.
-- Never sleep to wait for async work in a test; use
-  `any_spawner::Executor::tick().await` as the deterministic pump.
-- Under an `ssr`/`hydrate` feature graph, `leptos_axum` transitively enables
-  `reactive_graph`'s `sandboxed-arenas` feature, so native controller tests
-  must create an active `Owner` before constructing any signal:
-  `let owner = Owner::new(); owner.set();`, one line per test (see
-  `examples/team-demo-ssr`'s `ssr_test_owner()` helper). CSR-only builds
-  never activate that feature and need no such setup.
+- Use `clean_signals::testing` (the `testing` feature, as a dev-dependency):
+  `run_local(..)` runs the test on a current-thread runtime + `LocalSet` with
+  the executor initialised and an active `Owner` (needed under `ssr`/`hydrate`
+  feature graphs, harmless otherwise), and `pump().await` lets spawned tasks
+  progress. Do not hand-write that setup.
+- Never sleep to wait for async work in a test; `pump()` is the deterministic
+  wait.
 
 ## Failures
 
@@ -223,4 +232,6 @@ items documented, failures typed, every use case's failure path tested.
 - **Backend / transport:** `<http client, grpc, local db, ...>`
 - **App-scoped controllers:** `<e.g. SessionController, ConnectivityController>`
 - **Run / build commands:** `<trunk serve, cargo leptos watch, etc.>`
-- **Deviations from these rules (with justification):** none
+- **Deviations from these rules (with justification):** none — record every
+  deviation here with its justification (for example reusing wire DTOs as
+  entities in a small app), so reviewers can tell a decision from a mistake.
