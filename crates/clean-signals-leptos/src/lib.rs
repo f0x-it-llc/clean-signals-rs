@@ -11,6 +11,9 @@
 //!   the component.
 //! - [`use_interval`] — poll on a timer that stops when the component
 //!   unmounts.
+//! - [`use_polling`] — like `use_interval`, but awaits an async callback each
+//!   tick so slow requests never overlap, with optional immediate first run
+//!   and pause-while-hidden.
 //!
 //! Together they replace the hand-rolled patterns a raw-leptos page
 //! accumulates (a reference offender: cupline's `cl-dashboard/src/pages/orders.rs`
@@ -92,8 +95,10 @@ pub mod async_view;
 pub mod failure_listener;
 pub mod hooks;
 pub mod interval;
+pub mod polling;
 
 pub use async_view::{AsyncView, AsyncViewProps, ErrorSlot};
 pub use failure_listener::use_failure_listener;
 pub use hooks::{expect_controller, provide_controller, use_controller};
 pub use interval::use_interval;
+pub use polling::{PollOptions, use_polling};
