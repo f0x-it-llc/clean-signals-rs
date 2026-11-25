@@ -6,6 +6,11 @@
 //! components:
 //!
 //! - [`use_controller`] — build a controller once, dispose it on unmount.
+//! - [`dispatch`] — run an async controller call from an event handler,
+//!   client-only (a no-op during server rendering); replaces the client-only
+//!   `spawn_local` wrapper pages otherwise repeat.
+//! - [`use_controller_with_load`] — [`use_controller`] plus a one-shot
+//!   client-only load on mount.
 //! - [`AsyncView`] — render an `AsyncState<T, F>` signal declaratively.
 //! - [`use_failure_listener`] — surface a controller's failures, scoped to
 //!   the component.
@@ -99,6 +104,8 @@ pub mod polling;
 
 pub use async_view::{AsyncView, AsyncViewProps, ErrorSlot};
 pub use failure_listener::use_failure_listener;
-pub use hooks::{expect_controller, provide_controller, use_controller};
+pub use hooks::{
+    dispatch, expect_controller, provide_controller, use_controller, use_controller_with_load,
+};
 pub use interval::use_interval;
 pub use polling::{PollOptions, use_polling};

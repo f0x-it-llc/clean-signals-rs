@@ -11,6 +11,7 @@
 //! placed in context are **never** disposed by the pages that read them; the
 //! provider owns their lifecycle.
 
+use std::future::Future;
 use std::rc::Rc;
 
 use clean_signals::{ControllerCore, Failure};
@@ -57,6 +58,86 @@ where
         // still live here; `try_with_value` is a belt-and-braces guard.
         let _ = stored.try_with_value(|controller| (**controller).as_ref().dispose());
     });
+    stored
+}
+
+/// Runs an async controller call on the client only, once.
+///
+/// Pages that call an async controller method from an event handler or on
+/// mount otherwise repeat the same client-only `spawn_local` wrapper that
+/// reads the controller handle and bails out if the component is gone.
+/// `dispatch` provides that wrapper once.
+///
+/// On `wasm32` it spawns a local task that reads `controller` with
+/// `try_get_value` (the borrow is not held across an await). If the
+/// component has already been disposed the task does nothing; otherwise it
+/// awaits `f(controller)`.
+///
+/// On non-wasm targets it is a **no-op**: `f` is never invoked, so nothing
+/// fires during server rendering.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let controller = use_controller::<UsersController, AppFailure>(|| {
+///     UsersController::new(repo)
+/// });
+/// let on_click = move |_| dispatch(controller, |c| async move { c.reload().await });
+/// ```
+#[cfg(target_arch = "wasm32")]
+pub fn dispatch<C, Fut>(
+    controller: StoredValue<Rc<C>, LocalStorage>,
+    f: impl FnOnce(Rc<C>) -> Fut + 'static,
+) where
+    C: 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    leptos::task::spawn_local(async move {
+        if let Some(c) = controller.try_get_value() {
+            f(c).await;
+        }
+    });
+}
+
+/// Runs an async controller call on the client only, once.
+///
+/// Non-wasm build: a no-op that never invokes `f`, so nothing fires during
+/// server rendering. See the `wasm32` build for the full behaviour.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn dispatch<C, Fut>(
+    _controller: StoredValue<Rc<C>, LocalStorage>,
+    _f: impl FnOnce(Rc<C>) -> Fut + 'static,
+) where
+    C: 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+}
+
+/// [`use_controller`] plus a one-shot client-only load on mount.
+///
+/// Builds the controller exactly as [`use_controller`] does (same bounds,
+/// same disposal on owner cleanup), then calls [`dispatch`] once with
+/// `load`. On the server `load` never runs.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let controller = use_controller_with_load::<UsersController, AppFailure, _>(
+///     || UsersController::new(repo),
+///     |c| async move { c.reload().await },
+/// );
+/// ```
+pub fn use_controller_with_load<C, F, Fut>(
+    factory: impl FnOnce() -> C,
+    load: impl FnOnce(Rc<C>) -> Fut + 'static,
+) -> StoredValue<Rc<C>, LocalStorage>
+where
+    C: AsRef<ControllerCore<F>> + 'static,
+    F: Failure + Clone,
+    Fut: Future<Output = ()> + 'static,
+{
+    let stored = use_controller::<C, F>(factory);
+    dispatch(stored, load);
     stored
 }
 
@@ -128,6 +209,45 @@ mod tests {
             handle.core.is_disposed(),
             "owner cleanup disposes the controller"
         );
+    }
+
+    #[test]
+    fn use_controller_with_load_builds_once_and_disposes() {
+        use std::cell::Cell;
+        let built = Rc::new(Cell::new(0u32));
+        let owner = Owner::new();
+        let b = Rc::clone(&built);
+        let handle = owner.with(|| {
+            let stored = use_controller_with_load::<TestController, NetworkFailure, _>(
+                move || {
+                    b.set(b.get() + 1);
+                    TestController::new()
+                },
+                |_c| async {},
+            );
+            stored.get_value()
+        });
+
+        assert_eq!(built.get(), 1, "factory runs exactly once");
+        assert!(!handle.core.is_disposed(), "live while owner is alive");
+        owner.cleanup();
+        assert!(handle.core.is_disposed(), "owner cleanup disposes it");
+    }
+
+    #[test]
+    fn dispatch_is_noop_on_non_wasm() {
+        use std::cell::Cell;
+        let called = Rc::new(Cell::new(false));
+        let owner = Owner::new();
+        let c = Rc::clone(&called);
+        owner.with(|| {
+            let stored = StoredValue::new_local(Rc::new(TestController::new()));
+            dispatch(stored, move |_c| async move {
+                c.set(true);
+            });
+        });
+        assert!(!called.get(), "closure is not invoked off wasm32");
+        owner.cleanup();
     }
 
     #[test]
