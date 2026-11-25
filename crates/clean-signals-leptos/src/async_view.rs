@@ -16,6 +16,8 @@
 //!         loading=move || view! { <Spinner/> }
 //!         error=move |f: AppFailure| view! { <Banner text=f.user_message()/> }.into_any()
 //!         reloading_indicator=move || view! { <TopBar/> }
+//!         // opt in to keeping stale data visible beneath a refresh error:
+//!         stale_on_error=true
 //!     />
 //! }
 //! ```
@@ -56,8 +58,12 @@ impl<F> ErrorSlot<F> {
 /// - **`Data(value)`** → `children(value)`.
 /// - **`Reloading(value)`** → `children(value)` (stale data stays visible),
 ///   optionally preceded by the `reloading_indicator` slot.
-/// - **`Error { failure, .. }`** → the `error` slot (receives the owned
-///   `failure`), or a default div showing [`Failure::user_message`].
+/// - **`Error { failure, stale }`** → the `error` slot (receives the owned
+///   `failure`), or a default div showing [`Failure::user_message`]. With
+///   `stale_on_error=true` and `stale: Some(value)`, the error view is
+///   followed by `children(value)` so a failed refresh keeps the previous
+///   data visible; with `stale: None`, or the default `stale_on_error=false`,
+///   only the error view is rendered.
 ///
 /// The whole view is reactive: it re-renders whenever `state` changes.
 ///
@@ -83,6 +89,9 @@ impl<F> ErrorSlot<F> {
 ///   owned failure is passed so its [`Failure::user_message`] can be shown.
 /// - `reloading_indicator` *(optional)*: `Fn() -> impl IntoView` rendered
 ///   above the still-visible data during a refresh.
+/// - `stale_on_error` *(optional, default `false`)*: when `true`, an `Error`
+///   state that carries stale data renders the error view followed by
+///   `children(stale)` instead of the error view alone.
 #[component]
 pub fn AsyncView<T, F, Ch>(
     /// The controller's reactive state signal.
@@ -99,29 +108,66 @@ pub fn AsyncView<T, F, Ch>(
     /// Optional indicator rendered above stale data during a refresh.
     #[prop(optional, into)]
     reloading_indicator: Option<ViewFn>,
+    /// When `true`, keep stale data visible below the error on a failed
+    /// refresh. Defaults to `false`.
+    #[prop(optional)]
+    stale_on_error: bool,
 ) -> impl IntoView
 where
     T: Clone + Send + Sync + 'static,
     F: Failure + Clone,
     Ch: Fn(T) -> AnyView + Send + Sync + 'static,
 {
-    move || match state.get() {
-        AsyncState::Loading => match &loading {
+    move || {
+        render_state(
+            state.get(),
+            &children,
+            loading.as_ref(),
+            error.as_ref(),
+            reloading_indicator.as_ref(),
+            stale_on_error,
+        )
+    }
+}
+
+/// Maps one [`AsyncState`] snapshot to a view; the body of [`AsyncView`]'s
+/// reactive closure, separated so the state mapping can be unit-tested
+/// without a renderer.
+fn render_state<T, F, Ch>(
+    state: AsyncState<T, F>,
+    children: &Ch,
+    loading: Option<&ViewFn>,
+    error: Option<&ErrorSlot<F>>,
+    reloading_indicator: Option<&ViewFn>,
+    stale_on_error: bool,
+) -> AnyView
+where
+    F: Failure,
+    Ch: Fn(T) -> AnyView,
+{
+    match state {
+        AsyncState::Loading => match loading {
             Some(slot) => slot.run(),
             None => default_loading().into_any(),
         },
         AsyncState::Data(value) => children(value),
         AsyncState::Reloading(value) => {
             let content = children(value);
-            match &reloading_indicator {
+            match reloading_indicator {
                 Some(slot) => (slot.run(), content).into_any(),
                 None => content,
             }
         }
-        AsyncState::Error { failure, .. } => match &error {
-            Some(slot) => slot.run(failure),
-            None => default_error(&failure).into_any(),
-        },
+        AsyncState::Error { failure, stale } => {
+            let error_view = match error {
+                Some(slot) => slot.run(failure),
+                None => default_error(&failure).into_any(),
+            };
+            match stale {
+                Some(value) if stale_on_error => (error_view, children(value)).into_any(),
+                _ => error_view,
+            }
+        }
     }
 }
 
@@ -179,5 +225,54 @@ mod tests {
             };
         });
         owner.cleanup();
+    }
+
+    /// Runs the state mapping and reports `(error slot ran, children ran
+    /// with this value)`; rendering to HTML needs the `ssr` feature, so the
+    /// slots record their invocations instead.
+    fn run(state: AsyncState<i32, NetworkFailure>, stale_on_error: bool) -> (bool, Option<i32>) {
+        use std::sync::Mutex;
+        let owner = Owner::new();
+        let seen = owner.with(|| {
+            let error_ran = Arc::new(Mutex::new(false));
+            let error_flag = Arc::clone(&error_ran);
+            let data_seen = Mutex::new(None);
+            let children = |n: i32| {
+                *data_seen.lock().unwrap() = Some(n);
+                view! { <span>{n}</span> }.into_any()
+            };
+            let error: ErrorSlot<NetworkFailure> = ErrorSlot::from(move |_f: NetworkFailure| {
+                *error_flag.lock().unwrap() = true;
+                view! { <p>"boom"</p> }
+            });
+            let _view = render_state(state, &children, None, Some(&error), None, stale_on_error);
+            let error_ran = *error_ran.lock().unwrap();
+            let data_seen = *data_seen.lock().unwrap();
+            (error_ran, data_seen)
+        });
+        owner.cleanup();
+        seen
+    }
+
+    fn error_state(stale: Option<i32>) -> AsyncState<i32, NetworkFailure> {
+        AsyncState::Error {
+            failure: NetworkFailure::new("net"),
+            stale,
+        }
+    }
+
+    #[test]
+    fn stale_on_error_true_with_stale_renders_error_and_data() {
+        assert_eq!(run(error_state(Some(7)), true), (true, Some(7)));
+    }
+
+    #[test]
+    fn stale_on_error_true_without_stale_renders_only_error() {
+        assert_eq!(run(error_state(None), true), (true, None));
+    }
+
+    #[test]
+    fn stale_on_error_false_with_stale_renders_only_error() {
+        assert_eq!(run(error_state(Some(7)), false), (true, None));
     }
 }
